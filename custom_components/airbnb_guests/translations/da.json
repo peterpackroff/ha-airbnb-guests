@@ -1,0 +1,190 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Airbnb Guests",
+        "description": "Vælg den kalender, der indeholder dine Airbnb-bookinger (Airbnb iCal-linket tilføjet med integrationen Remote Calendar). Hver booking bliver til et ophold med sin egen rettighedsgruppe, gæstelogin og dørkode. Forskydninger er minutter: negativ = tidligere, positiv = senere.",
+        "data": {
+          "calendar": "Airbnb-kalender",
+          "checkin_time": "Check-in-tidspunkt",
+          "checkout_time": "Check-ud-tidspunkt",
+          "start_offset": "Start-forskydning (minutter)",
+          "end_offset": "Slut-forskydning (minutter)",
+          "guests": "Gæstelogins pr. ophold"
+        },
+        "data_description": {
+          "checkin_time": "Airbnb-kalendere indeholder kun datoer, så adgangen starter på dette tidspunkt på ankomstdagen.",
+          "checkout_time": "Adgangen slutter på dette tidspunkt på afrejsedagen.",
+          "start_offset": "Lægges til check-in-tidspunktet. -120 giver adgang 2 timer før check-in.",
+          "end_offset": "Lægges til check-ud-tidspunktet. 60 beholder adgangen 1 time efter check-ud.",
+          "guests": "Hvor mange gæstelogins der oprettes for hvert ophold. Brug 0, hvis du kun vil have en dørkode eller tilknytte eksisterende brugere."
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "Airbnb Guests er allerede sat op."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Indstillinger for Airbnb Guests",
+        "menu_options": {
+          "general": "Kalender, tider og forskydninger",
+          "access": "Standardadgang for nye ophold",
+          "locks": "Dørkoder",
+          "notifications": "Beskeder"
+        }
+      },
+      "general": {
+        "title": "Kalender, tider og forskydninger",
+        "description": "Ændringer her gælder nye ophold. Åbn et ophold under Enheder og tjenester for kun at ændre det ene.",
+        "data": {
+          "calendar": "Airbnb-kalender",
+          "only_titles": "Kun begivenheder hvis titel indeholder",
+          "ignore_titles": "Ignorér begivenheder hvis titel indeholder",
+          "checkin_time": "Check-in-tidspunkt",
+          "checkout_time": "Check-ud-tidspunkt",
+          "start_offset": "Start-forskydning (minutter)",
+          "end_offset": "Slut-forskydning (minutter)",
+          "lookahead_days": "Opret ophold så mange dage frem",
+          "guests": "Gæstelogins pr. ophold",
+          "user_prefix": "Præfiks til loginnavn",
+          "local_only": "Gæster kan kun logge ind fra hjemmenetværket"
+        },
+        "data_description": {
+          "only_titles": "Kommasepareret. Lad feltet stå tomt for at tage alle begivenheder med.",
+          "ignore_titles": "Kommasepareret. Airbnb markerer blokerede dage som 'Not available'.",
+          "start_offset": "Negativ = adgangen starter før check-in, positiv = senere.",
+          "end_offset": "Negativ = adgangen slutter før check-ud, positiv = senere."
+        }
+      },
+      "access": {
+        "title": "Standardadgang for nye ophold",
+        "description": "Gæster kan kun se og styre entiteterne i disse områder (plus eventuelle ekstra entiteter), og kun de valgte dashboards vises i deres sidemenu. Hvert ophold starter som en kopi af dette og kan ændres bagefter.",
+        "data": {
+          "area_ids": "Områder",
+          "dashboards": "Dashboards",
+          "extra_entities": "Ekstra entiteter (fx dørlåsen)"
+        }
+      },
+      "locks": {
+        "title": "Dørkoder",
+        "description": "En PIN-kode skrives til en kodeplads i låsen, når et opholds adgang begynder, og fjernes, når den slutter. Z-Wave JS-, ZHA- og Matter-låse virker direkte. Til andre låse vælger du to scripts: de modtager variablerne lock_entity, slot, code og name (sæt) eller lock_entity og slot (ryd).",
+        "data": {
+          "locks": "Låse",
+          "slot_first": "Første kodeplads der bruges",
+          "slot_count": "Antal pladser",
+          "pin_mode": "PIN-type",
+          "pin_length": "PIN-længde",
+          "set_script": "Script der sætter en kode",
+          "clear_script": "Script der rydder en kode"
+        },
+        "data_description": {
+          "pin_mode": "Telefoncifre bruger de sidste 4 cifre af telefonnummeret fra Airbnb-bookingen, hvis de findes."
+        }
+      },
+      "notifications": {
+        "title": "Beskeder",
+        "description": "Logins og dørkoder vises altid som en notifikation i Home Assistant. Du kan også sende dem til en notify-tjeneste.",
+        "data": {
+          "notify": "Notify-tjeneste (fx notify.mobile_app_telefon)"
+        }
+      }
+    },
+    "error": {
+      "unsupported_lock": "Disse låse er ikke Z-Wave JS-, ZHA- eller Matter-låse, så vælg begge scripts: {locks}"
+    }
+  },
+  "config_subentries": {
+    "stay": {
+      "initiate_flow": {
+        "user": "Tilføj ophold",
+        "reconfigure": "Redigér ophold"
+      },
+      "entry_type": "Ophold",
+      "step": {
+        "user": {
+          "title": "Tilføj et ophold manuelt",
+          "description": "Til et besøg, der ikke står i Airbnb-kalenderen.",
+          "data": {
+            "name": "Navn",
+            "start": "Ankomst",
+            "end": "Afrejse",
+            "guests": "Gæstelogins",
+            "extra_user_ids": "Tilknyt eksisterende brugere",
+            "area_ids": "Områder",
+            "dashboards": "Dashboards",
+            "extra_entities": "Ekstra entiteter",
+            "start_offset": "Start-forskydning (minutter)",
+            "end_offset": "Slut-forskydning (minutter)",
+            "pin": "Fast dørkode (valgfri)"
+          },
+          "data_description": {
+            "extra_user_ids": "Eksisterende brugere uden administratorrettigheder flyttes ind i opholdets gruppe, mens det er aktivt, og sættes tilbage bagefter.",
+            "pin": "4 til 10 cifre. Lad feltet stå tomt for at få en genereret."
+          }
+        },
+        "reconfigure": {
+          "title": "Redigér {stay}",
+          "description": "Hvem der får adgang, til hvad, og hvornår. Ændringer træder i kraft med det samme.",
+          "data": {
+            "name": "Navn",
+            "start": "Ankomst",
+            "end": "Afrejse",
+            "guests": "Gæstelogins",
+            "extra_user_ids": "Tilknyt eksisterende brugere",
+            "area_ids": "Områder",
+            "dashboards": "Dashboards",
+            "extra_entities": "Ekstra entiteter",
+            "start_offset": "Start-forskydning (minutter)",
+            "end_offset": "Slut-forskydning (minutter)",
+            "pin": "Fast dørkode (valgfri)"
+          },
+          "data_description": {
+            "extra_user_ids": "Eksisterende brugere uden administratorrettigheder flyttes ind i opholdets gruppe, mens det er aktivt, og sættes tilbage bagefter.",
+            "pin": "4 til 10 cifre. Lad feltet stå tomt for at få en genereret."
+          }
+        }
+      },
+      "error": {
+        "invalid_pin": "Dørkoden skal være 4 til 10 cifre.",
+        "invalid_period": "Adgangen skal slutte efter, at den begynder.",
+        "name_required": "Skriv et navn."
+      },
+      "abort": {
+        "reconfigure_successful": "Opholdet er opdateret."
+      }
+    }
+  },
+  "selector": {
+    "pin_mode": {
+      "options": {
+        "random": "Tilfældige cifre",
+        "phone_last4": "Sidste 4 cifre af telefonnummeret fra bookingen"
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "stay_status": {
+        "name": "Status",
+        "state": {
+          "upcoming": "Kommende",
+          "active": "Aktiv"
+        }
+      }
+    },
+    "button": {
+      "reset_credentials": {
+        "name": "Reset credentials"
+      }
+    }
+  },
+  "services": {
+    "refresh": {
+      "name": "Opdatér",
+      "description": "Læs kalenderen nu og gennemfør alle ændringer."
+    }
+  }
+}

@@ -1,0 +1,58 @@
+"""Airbnb Guests: a group, guest logins and a door code for every booking."""
+
+from __future__ import annotations
+
+import logging
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import Platform
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.helpers.typing import ConfigType
+
+from .const import DOMAIN, SERVICE_REFRESH
+from .manager import GuestManager
+
+_LOGGER = logging.getLogger(__name__)
+
+PLATFORMS = [Platform.SENSOR, Platform.BUTTON]
+
+type AirbnbGuestsConfigEntry = ConfigEntry[GuestManager]
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Register the services once for the whole integration."""
+
+    async def _refresh(_call: ServiceCall) -> None:
+        for entry in hass.config_entries.async_loaded_entries(DOMAIN):
+            await entry.runtime_data.async_reconcile()
+
+    hass.services.async_register(DOMAIN, SERVICE_REFRESH, _refresh)
+    return True
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: AirbnbGuestsConfigEntry) -> bool:
+    manager = GuestManager(hass, entry)
+    await manager.async_load()
+    entry.runtime_data = manager
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    # Fires for option changes and for every stay added, edited or removed in the UI.
+    entry.async_on_unload(entry.add_update_listener(_changed))
+    await manager.async_start()
+    return True
+
+
+async def _changed(hass: HomeAssistant, entry: AirbnbGuestsConfigEntry) -> None:
+    entry.runtime_data.async_request_reconcile()
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: AirbnbGuestsConfigEntry) -> bool:
+    if unloaded := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        await entry.runtime_data.async_stop()
+    return unloaded
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: AirbnbGuestsConfigEntry) -> None:
+    """Deleting the integration removes every login, group and door code it made."""
+    manager = GuestManager(hass, entry)
+    await manager.async_load()
+    await manager.async_teardown_all()

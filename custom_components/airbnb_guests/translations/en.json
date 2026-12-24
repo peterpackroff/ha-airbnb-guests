@@ -1,0 +1,190 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Airbnb Guests",
+        "description": "Pick the calendar that holds your Airbnb bookings (the Airbnb iCal link added with the Remote Calendar integration). Every booking becomes a stay with its own permission group, guest logins and door code. Offsets are minutes: negative = earlier, positive = later.",
+        "data": {
+          "calendar": "Airbnb calendar",
+          "checkin_time": "Check-in time",
+          "checkout_time": "Check-out time",
+          "start_offset": "Start offset (minutes)",
+          "end_offset": "End offset (minutes)",
+          "guests": "Guest logins per stay"
+        },
+        "data_description": {
+          "checkin_time": "Airbnb calendars only contain dates, so access starts at this time on the arrival day.",
+          "checkout_time": "Access ends at this time on the departure day.",
+          "start_offset": "Added to the check-in time. -120 gives access 2 hours before check-in.",
+          "end_offset": "Added to the check-out time. 60 keeps access 1 hour after check-out.",
+          "guests": "How many guest logins to create for each stay. Use 0 if you only want a door code or attach existing users."
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "Airbnb Guests is already set up."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Airbnb Guests settings",
+        "menu_options": {
+          "general": "Calendar, times and offsets",
+          "access": "Default access for new stays",
+          "locks": "Door codes",
+          "notifications": "Messages"
+        }
+      },
+      "general": {
+        "title": "Calendar, times and offsets",
+        "description": "Changes here apply to new stays. Open a stay in Devices & services to change just that one.",
+        "data": {
+          "calendar": "Airbnb calendar",
+          "only_titles": "Only events whose title contains",
+          "ignore_titles": "Ignore events whose title contains",
+          "checkin_time": "Check-in time",
+          "checkout_time": "Check-out time",
+          "start_offset": "Start offset (minutes)",
+          "end_offset": "End offset (minutes)",
+          "lookahead_days": "Create stays this many days ahead",
+          "guests": "Guest logins per stay",
+          "user_prefix": "Login name prefix",
+          "local_only": "Guests can only log in from the home network"
+        },
+        "data_description": {
+          "only_titles": "Comma separated. Leave empty to include every event.",
+          "ignore_titles": "Comma separated. Airbnb marks blocked days 'Not available'.",
+          "start_offset": "Negative = access begins earlier than check-in, positive = later.",
+          "end_offset": "Negative = access ends earlier than check-out, positive = later."
+        }
+      },
+      "access": {
+        "title": "Default access for new stays",
+        "description": "Guests can only see and control the entities in these areas (plus any extra entities), and only the chosen dashboards are shown in their sidebar. Each stay starts as a copy of this and can be changed afterwards.",
+        "data": {
+          "area_ids": "Areas",
+          "dashboards": "Dashboards",
+          "extra_entities": "Extra entities (for example the door lock)"
+        }
+      },
+      "locks": {
+        "title": "Door codes",
+        "description": "A PIN is written to a lock slot when a stay's access begins and removed when it ends. Z-Wave JS, ZHA and Matter locks work directly. For any other lock, pick two scripts: they receive the variables lock_entity, slot, code and name (set) or lock_entity and slot (clear).",
+        "data": {
+          "locks": "Locks",
+          "slot_first": "First code slot to use",
+          "slot_count": "Number of slots",
+          "pin_mode": "PIN type",
+          "pin_length": "PIN length",
+          "set_script": "Script that sets a code",
+          "clear_script": "Script that clears a code"
+        },
+        "data_description": {
+          "pin_mode": "Phone digits use the last 4 phone digits from the Airbnb booking when it has them."
+        }
+      },
+      "notifications": {
+        "title": "Messages",
+        "description": "Logins and door codes always appear as a notification in Home Assistant. Optionally also send them to a notify service.",
+        "data": {
+          "notify": "Notify service (for example notify.mobile_app_phone)"
+        }
+      }
+    },
+    "error": {
+      "unsupported_lock": "These locks are not Z-Wave JS, ZHA or Matter locks, so pick both scripts: {locks}"
+    }
+  },
+  "config_subentries": {
+    "stay": {
+      "initiate_flow": {
+        "user": "Add stay",
+        "reconfigure": "Edit stay"
+      },
+      "entry_type": "Stay",
+      "step": {
+        "user": {
+          "title": "Add a stay by hand",
+          "description": "For a visit that is not in the Airbnb calendar.",
+          "data": {
+            "name": "Name",
+            "start": "Arrival",
+            "end": "Departure",
+            "guests": "Guest logins",
+            "extra_user_ids": "Attach existing users",
+            "area_ids": "Areas",
+            "dashboards": "Dashboards",
+            "extra_entities": "Extra entities",
+            "start_offset": "Start offset (minutes)",
+            "end_offset": "End offset (minutes)",
+            "pin": "Fixed door code (optional)"
+          },
+          "data_description": {
+            "extra_user_ids": "Existing non-admin users are moved into this stay's group while it is active and put back afterwards.",
+            "pin": "4 to 10 digits. Leave empty to generate one."
+          }
+        },
+        "reconfigure": {
+          "title": "Edit {stay}",
+          "description": "Who gets access, to what, and when. Changes take effect straight away.",
+          "data": {
+            "name": "Name",
+            "start": "Arrival",
+            "end": "Departure",
+            "guests": "Guest logins",
+            "extra_user_ids": "Attach existing users",
+            "area_ids": "Areas",
+            "dashboards": "Dashboards",
+            "extra_entities": "Extra entities",
+            "start_offset": "Start offset (minutes)",
+            "end_offset": "End offset (minutes)",
+            "pin": "Fixed door code (optional)"
+          },
+          "data_description": {
+            "extra_user_ids": "Existing non-admin users are moved into this stay's group while it is active and put back afterwards.",
+            "pin": "4 to 10 digits. Leave empty to generate one."
+          }
+        }
+      },
+      "error": {
+        "invalid_pin": "The door code must be 4 to 10 digits.",
+        "invalid_period": "Access must end after it begins.",
+        "name_required": "Enter a name."
+      },
+      "abort": {
+        "reconfigure_successful": "Stay updated."
+      }
+    }
+  },
+  "selector": {
+    "pin_mode": {
+      "options": {
+        "random": "Random digits",
+        "phone_last4": "Last 4 phone digits from the booking"
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "stay_status": {
+        "name": "Status",
+        "state": {
+          "upcoming": "Upcoming",
+          "active": "Active"
+        }
+      }
+    },
+    "button": {
+      "reset_credentials": {
+        "name": "Reset credentials"
+      }
+    }
+  },
+  "services": {
+    "refresh": {
+      "name": "Refresh",
+      "description": "Read the calendar now and apply every change."
+    }
+  }
+}
