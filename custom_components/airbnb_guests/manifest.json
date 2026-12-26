@@ -1,13 +1,14 @@
 {
   "domain": "airbnb_guests",
   "name": "Airbnb Guests",
+  "after_dependencies": ["smtp"],
   "codeowners": ["@Vandmollevej"],
   "config_flow": true,
-  "dependencies": ["calendar", "frontend", "persistent_notification"],
+  "dependencies": ["calendar", "frontend", "http", "persistent_notification"],
   "documentation": "https://github.com/Vandmollevej/ha-airbnb-guests",
   "integration_type": "service",
   "iot_class": "calculated",
   "issue_tracker": "https://github.com/Vandmollevej/ha-airbnb-guests/issues",
   "requirements": [],
-  "version": "0.1.0"
+  "version": "0.2.0"
 }

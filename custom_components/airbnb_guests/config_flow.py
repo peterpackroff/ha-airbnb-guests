@@ -19,7 +19,7 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 from homeassistant.util import dt as dt_util
 
-from . import access, locks
+from . import access, locks, mail
 from .const import (
     CONF_AREAS,
     CONF_CALENDAR,
@@ -31,6 +31,7 @@ from .const import (
     CONF_ENTITIES,
     CONF_GUESTS,
     CONF_IGNORE_TITLES,
+    CONF_INVITE_MAX,
     CONF_LOCAL_ONLY,
     CONF_LOCKS,
     CONF_LOOKAHEAD_DAYS,
@@ -38,6 +39,7 @@ from .const import (
     CONF_ONLY_TITLES,
     CONF_PIN_LENGTH,
     CONF_PIN_MODE,
+    CONF_SEND_MAIL,
     CONF_SET_SCRIPT,
     CONF_SLOT_COUNT,
     CONF_SLOT_FIRST,
@@ -50,9 +52,11 @@ from .const import (
     SOURCE_MANUAL,
     ST_AREAS,
     ST_DASHBOARDS,
+    ST_EMAIL,
     ST_END_OFFSET,
     ST_ENTITIES,
     ST_GUESTS,
+    ST_INVITE_MAX,
     ST_PIN,
     ST_SOURCE,
     ST_START_OFFSET,
@@ -109,6 +113,7 @@ def _general_fields() -> dict[Any, Any]:
         probatio.Required(CONF_END_OFFSET): _offset(),
         probatio.Required(CONF_LOOKAHEAD_DAYS): _number(1, 365),
         probatio.Required(CONF_GUESTS): _number(0, 10),
+        probatio.Required(CONF_INVITE_MAX): _number(0, 20),
         probatio.Required(CONF_USER_PREFIX): selector.TextSelector(),
         probatio.Required(CONF_LOCAL_ONLY): selector.BooleanSelector(),
     }
@@ -139,7 +144,10 @@ def _locks_fields() -> dict[Any, Any]:
 
 
 def _notify_fields() -> dict[Any, Any]:
-    return {probatio.Optional(CONF_NOTIFY): selector.TextSelector()}
+    return {
+        probatio.Optional(CONF_NOTIFY): selector.TextSelector(),
+        probatio.Required(CONF_SEND_MAIL): selector.BooleanSelector(),
+    }
 
 
 def _normalize(values: dict[str, Any]) -> dict[str, Any]:
@@ -150,6 +158,7 @@ def _normalize(values: dict[str, Any]) -> dict[str, Any]:
         CONF_END_OFFSET,
         CONF_LOOKAHEAD_DAYS,
         CONF_GUESTS,
+        CONF_INVITE_MAX,
         CONF_SLOT_FIRST,
         CONF_SLOT_COUNT,
         CONF_PIN_LENGTH,
@@ -347,6 +356,13 @@ class StayFlow(ConfigSubentryFlow):
             values[ST_PIN] = str(values.get(ST_PIN, "") or "").strip()
             if values[ST_PIN] and not _PIN_RE.match(values[ST_PIN]):
                 errors[ST_PIN] = "invalid_pin"
+            values[ST_EMAIL] = str(values.get(ST_EMAIL, "") or "").strip()
+            if values[ST_EMAIL] and not mail.valid_address(values[ST_EMAIL]):
+                errors[ST_EMAIL] = "invalid_email"
+            if ST_INVITE_MAX not in values:
+                values[ST_INVITE_MAX] = current.get(
+                    ST_INVITE_MAX, stay_defaults(settings)[ST_INVITE_MAX]
+                )
 
             data = {**current, **{k: v for k, v in values.items() if k != "name"}}
             if manual:
@@ -416,6 +432,10 @@ class StayFlow(ConfigSubentryFlow):
                 probatio.Required(ST_START_OFFSET): _offset(),
                 probatio.Required(ST_END_OFFSET): _offset(),
                 probatio.Optional(ST_PIN): selector.TextSelector(),
+                probatio.Optional(ST_EMAIL): selector.TextSelector(
+                    selector.TextSelectorConfig(type=selector.TextSelectorType.EMAIL)
+                ),
+                probatio.Optional(ST_INVITE_MAX): _number(0, 20),
             }
         )
         suggested = {**current, **(user_input or {})}

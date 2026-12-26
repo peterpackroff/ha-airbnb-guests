@@ -49,6 +49,7 @@
           "end_offset": "Slut-forskydning (minutter)",
           "lookahead_days": "Opret ophold så mange dage frem",
           "guests": "Gæstelogins pr. ophold",
+          "invite_max_users": "Brugere en gæst selv kan oprette",
           "user_prefix": "Præfiks til loginnavn",
           "local_only": "Gæster kan kun logge ind fra hjemmenetværket"
         },
@@ -56,7 +57,8 @@
           "only_titles": "Kommasepareret. Lad feltet stå tomt for at tage alle begivenheder med.",
           "ignore_titles": "Kommasepareret. Airbnb markerer blokerede dage som 'Not available'.",
           "start_offset": "Negativ = adgangen starter før check-in, positiv = senere.",
-          "end_offset": "Negativ = adgangen slutter før check-ud, positiv = senere."
+          "end_offset": "Negativ = adgangen slutter før check-ud, positiv = senere.",
+          "invite_max_users": "Hvert ophold har et personligt invitationslink, hvor gæsten selv opretter disse ekstra brugere, kun under opholdet. 0 slår invitationer fra."
         }
       },
       "access": {
@@ -86,9 +88,13 @@
       },
       "notifications": {
         "title": "Beskeder",
-        "description": "Logins og dørkoder vises altid som en notifikation i Home Assistant. Du kan også sende dem til en notify-tjeneste.",
+        "description": "Logins, dørkoder og invitationslinket vises altid som en notifikation i Home Assistant. Du kan også sende dem til en notify-tjeneste.",
         "data": {
-          "notify": "Notify-tjeneste (fx notify.mobile_app_telefon)"
+          "notify": "Notify-tjeneste (fx notify.mobile_app_telefon)",
+          "send_mail": "Send invitationen på mail til gæsten"
+        },
+        "data_description": {
+          "send_mail": "Bruger SMTP-integrationen og gælder kun ophold, hvor du har skrevet gæstens e-mailadresse."
         }
       }
     },
@@ -118,11 +124,14 @@
             "extra_entities": "Ekstra entiteter",
             "start_offset": "Start-forskydning (minutter)",
             "end_offset": "Slut-forskydning (minutter)",
-            "pin": "Fast dørkode (valgfri)"
+            "pin": "Fast dørkode (valgfri)",
+            "guest_email": "Gæstens e-mail (valgfri)",
+            "invite_max_users": "Brugere gæsten selv kan oprette"
           },
           "data_description": {
             "extra_user_ids": "Eksisterende brugere uden administratorrettigheder flyttes ind i opholdets gruppe, mens det er aktivt, og sættes tilbage bagefter.",
-            "pin": "4 til 10 cifre. Lad feltet stå tomt for at få en genereret."
+            "pin": "4 til 10 cifre. Lad feltet stå tomt for at få en genereret.",
+            "guest_email": "Airbnb deler den ikke, så skriv den selv. Invitationslinket sendes hertil, når adgangen begynder (kræver SMTP-integrationen)."
           }
         },
         "reconfigure": {
@@ -139,15 +148,19 @@
             "extra_entities": "Ekstra entiteter",
             "start_offset": "Start-forskydning (minutter)",
             "end_offset": "Slut-forskydning (minutter)",
-            "pin": "Fast dørkode (valgfri)"
+            "pin": "Fast dørkode (valgfri)",
+            "guest_email": "Gæstens e-mail (valgfri)",
+            "invite_max_users": "Brugere gæsten selv kan oprette"
           },
           "data_description": {
             "extra_user_ids": "Eksisterende brugere uden administratorrettigheder flyttes ind i opholdets gruppe, mens det er aktivt, og sættes tilbage bagefter.",
-            "pin": "4 til 10 cifre. Lad feltet stå tomt for at få en genereret."
+            "pin": "4 til 10 cifre. Lad feltet stå tomt for at få en genereret.",
+            "guest_email": "Airbnb deler den ikke, så skriv den selv. Invitationslinket sendes hertil, når adgangen begynder (kræver SMTP-integrationen)."
           }
         }
       },
       "error": {
+        "invalid_email": "Skriv en gyldig e-mailadresse.",
         "invalid_pin": "Dørkoden skal være 4 til 10 cifre.",
         "invalid_period": "Adgangen skal slutte efter, at den begynder.",
         "name_required": "Skriv et navn."
@@ -178,6 +191,9 @@
     "button": {
       "reset_credentials": {
         "name": "Reset credentials"
+      },
+      "send_invite": {
+        "name": "Send invitation"
       }
     }
   },

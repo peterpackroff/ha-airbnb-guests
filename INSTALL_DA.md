@@ -12,7 +12,8 @@ Det kræver Home Assistant **2026.12.1 eller nyere**.
    Brug fx Samba, SSH/SFTP eller Studio Code Server.
 3. Genstart Home Assistant under **Settings → System → Restart**.
 
-Alternativt kan repositoryet tilføjes i HACS som et **Custom repository** af typen **Integration**.
+Alternativt kan repositoryet tilføjes i HACS (Marketplace) med **Add from link**: `https://github.com/Vandmollevej/ha-airbnb-guests`.
+Ved en opdatering skal Home Assistant genstartes bagefter.
 
 ## 2. Hent din Airbnb-kalender
 
@@ -46,20 +47,35 @@ Et ophold, der ikke findes i Airbnb, tilføjer du med **Add stay**.
 
 Tilknyttede brugere (kun ikke-administratorer) bliver begrænset til opholdets gruppe, mens opholdet er aktivt, og sat tilbage bagefter.
 
-## 6. Dørkode (valgfrit)
+## 6. Invitation til gæsten
+
+Hvert ophold har et personligt link, hvor gæsten selv opretter ekstra brugere til dem, de rejser med.
+Brugerne får præcis samme områder og dashboards som opholdet, og de slettes, når opholdet slutter.
+Linket virker kun, mens adgangen er åben, og står i notifikationen, når adgangen starter.
+
+- Antal brugere pr. ophold: **Configure → Calendar, times and offsets → Logins a guest can create themselves** (0 slår det fra).
+- Mail til gæsten: Airbnb deler ikke gæstens e-mail, så skriv den på opholdet under **Edit stay → Guest e-mail**.
+  Det kræver, at **SMTP**-integrationen er sat op under **Settings → Devices & services**.
+  Knappen **Send invitation** på opholdet sender mailen igen.
+- Uden SMTP eller uden e-mail står linket kun i notifikationen, og du sender det selv.
+
+## 7. Dørkode (valgfrit)
+
+Bruger du Danalocks egen Airbnb-integration, så lad **Door codes** stå tomt. Så sætter Airbnb og Danalock koden selv.
 
 **Configure → Door codes**: vælg låsen.
 Z-Wave JS-, ZHA- og Matter-låse virker direkte.
 Til andre låse vælger du to scripts. *Set*-scriptet får `lock_entity`, `slot`, `code` og `name`. *Clear*-scriptet får `lock_entity` og `slot`.
 Koden skrives, når adgangen åbner, og slettes, når den lukker.
 
-## 7. Første test uden rigtige gæster
+## 8. Første test uden rigtige gæster
 
 1. Tryk **Add stay**. Giv det et navn, og sæt ankomst til om et par minutter og afrejse til om en time.
 2. Vælg ét testområde og ét dashboard.
-3. Når adgangen åbner, dukker en notifikation op med brugernavn, adgangskode og eventuel dørkode.
+3. Når adgangen åbner, dukker en notifikation op med brugernavn, adgangskode, invitationslink og eventuel dørkode.
 4. Log ind med den bruger i et privat browservindue. Kontrollér, at kun testområdets entiteter kan styres.
-5. Slet opholdet. Brugeren, gruppen og dørkoden forsvinder med det samme.
+5. Åbn invitationslinket i et privat vindue, opret en ekstra bruger, og log ind med den.
+6. Slet opholdet. Brugeren, gruppen og dørkoden forsvinder med det samme.
 
 ## Kendte forbehold
 

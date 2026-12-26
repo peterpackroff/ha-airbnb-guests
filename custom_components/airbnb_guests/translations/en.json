@@ -49,6 +49,7 @@
           "end_offset": "End offset (minutes)",
           "lookahead_days": "Create stays this many days ahead",
           "guests": "Guest logins per stay",
+          "invite_max_users": "Logins a guest can create themselves",
           "user_prefix": "Login name prefix",
           "local_only": "Guests can only log in from the home network"
         },
@@ -56,7 +57,8 @@
           "only_titles": "Comma separated. Leave empty to include every event.",
           "ignore_titles": "Comma separated. Airbnb marks blocked days 'Not available'.",
           "start_offset": "Negative = access begins earlier than check-in, positive = later.",
-          "end_offset": "Negative = access ends earlier than check-out, positive = later."
+          "end_offset": "Negative = access ends earlier than check-out, positive = later.",
+          "invite_max_users": "Every stay has a personal invitation link where the guest creates these extra logins, only during the stay. 0 turns invitations off."
         }
       },
       "access": {
@@ -86,9 +88,13 @@
       },
       "notifications": {
         "title": "Messages",
-        "description": "Logins and door codes always appear as a notification in Home Assistant. Optionally also send them to a notify service.",
+        "description": "Logins, door codes and the invitation link always appear as a notification in Home Assistant. Optionally also send them to a notify service.",
         "data": {
-          "notify": "Notify service (for example notify.mobile_app_phone)"
+          "notify": "Notify service (for example notify.mobile_app_phone)",
+          "send_mail": "Mail the invitation to the guest"
+        },
+        "data_description": {
+          "send_mail": "Uses the SMTP integration, and only for stays where you have typed the guest's e-mail address."
         }
       }
     },
@@ -118,11 +124,14 @@
             "extra_entities": "Extra entities",
             "start_offset": "Start offset (minutes)",
             "end_offset": "End offset (minutes)",
-            "pin": "Fixed door code (optional)"
+            "pin": "Fixed door code (optional)",
+            "guest_email": "Guest e-mail (optional)",
+            "invite_max_users": "Logins the guest can create themselves"
           },
           "data_description": {
             "extra_user_ids": "Existing non-admin users are moved into this stay's group while it is active and put back afterwards.",
-            "pin": "4 to 10 digits. Leave empty to generate one."
+            "pin": "4 to 10 digits. Leave empty to generate one.",
+            "guest_email": "Airbnb does not share it, so type it in. The invitation link is mailed here when access begins (needs the SMTP integration)."
           }
         },
         "reconfigure": {
@@ -139,15 +148,19 @@
             "extra_entities": "Extra entities",
             "start_offset": "Start offset (minutes)",
             "end_offset": "End offset (minutes)",
-            "pin": "Fixed door code (optional)"
+            "pin": "Fixed door code (optional)",
+            "guest_email": "Guest e-mail (optional)",
+            "invite_max_users": "Logins the guest can create themselves"
           },
           "data_description": {
             "extra_user_ids": "Existing non-admin users are moved into this stay's group while it is active and put back afterwards.",
-            "pin": "4 to 10 digits. Leave empty to generate one."
+            "pin": "4 to 10 digits. Leave empty to generate one.",
+            "guest_email": "Airbnb does not share it, so type it in. The invitation link is mailed here when access begins (needs the SMTP integration)."
           }
         }
       },
       "error": {
+        "invalid_email": "Enter a valid e-mail address.",
         "invalid_pin": "The door code must be 4 to 10 digits.",
         "invalid_period": "Access must end after it begins.",
         "name_required": "Enter a name."
@@ -178,6 +191,9 @@
     "button": {
       "reset_credentials": {
         "name": "Reset credentials"
+      },
+      "send_invite": {
+        "name": "Send invitation"
       }
     }
   },

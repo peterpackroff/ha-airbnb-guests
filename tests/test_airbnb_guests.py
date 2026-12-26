@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from datetime import date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -13,8 +14,8 @@ import aiohttp
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from custom_components.airbnb_guests import access, locks
-from custom_components.airbnb_guests.const import DOMAIN
+from custom_components.airbnb_guests import access, locks, mail
+from custom_components.airbnb_guests.const import DOMAIN, INVITE_PATH
 from custom_components.airbnb_guests.manager import GuestManager
 from custom_components.airbnb_guests.models import (
     activation_window,
@@ -665,6 +666,7 @@ class FlowTests(HaCase):
                 "end_offset": 45,
                 "lookahead_days": 60,
                 "guests": 2,
+                "invite_max_users": 3,
                 "user_prefix": "Gæst",
                 "local_only": False,
             },
@@ -673,6 +675,7 @@ class FlowTests(HaCase):
         self.assertEqual(entry.options["start_offset"], -90)
         self.assertEqual(entry.options["end_offset"], 45)
         self.assertEqual(entry.options["guests"], 2)
+        self.assertEqual(entry.options["invite_max_users"], 3)
         self.assertFalse(entry.options["local_only"])
         self.assertEqual(entry.options["ignore_titles"], "")  # cleared field stays cleared
         self.assertEqual(entry.options["area_ids"], [self.living])  # other pages untouched
@@ -783,6 +786,37 @@ class FlowTests(HaCase):
         await self.sync(at(25, 10))
         self.assertEqual(len(await self.guests()), 2)
 
+    async def test_the_guest_email_is_validated_saved_and_can_be_cleared(self):
+        entry = await self.setup_entry()
+        self.calendar.events = [booking()]
+        await self.sync(at(23, 12))
+        sub = self.stay()
+
+        async def submit(values):
+            edit = await self.hass.config_entries.subentries.async_init(
+                (entry.entry_id, "stay"),
+                context={"source": "reconfigure", "subentry_id": sub.subentry_id},
+            )
+            return await self.hass.config_entries.subentries.async_configure(
+                edit["flow_id"],
+                {"guests": 1, "start_offset": 0, "end_offset": 0, **values},
+            )
+
+        bad = await submit({"guest_email": "not an address"})
+        self.assertEqual(bad["errors"], {"guest_email": "invalid_email"})
+        done = await submit({"guest_email": " guest@example.test ", "invite_max_users": 2})
+        self.assertEqual(done["type"], "abort")
+        self.assertEqual(self.stay().data["guest_email"], "guest@example.test")
+        self.assertEqual(self.stay().data["invite_max_users"], 2)
+        done = await submit({})  # field left empty = cleared; the limit is kept
+        self.assertEqual(done["type"], "abort")
+        self.assertEqual(self.stay().data["guest_email"], "")
+        self.assertEqual(self.stay().data["invite_max_users"], 2)
+        # a calendar sync must never wipe what the owner typed
+        await submit({"guest_email": "guest@example.test"})
+        await self.sync()
+        self.assertEqual(self.stay().data["guest_email"], "guest@example.test")
+
 
 class RemovalTests(HaCase):
     async def test_deleting_the_integration_removes_logins_groups_and_codes_and_restores_users(
@@ -886,6 +920,291 @@ class EndToEndTests(HaCase):
         self.assertEqual(await self.rest_status(token, self.lamp_living), 200)
         await self.sync(at(28, 11, 1))
         self.assertEqual(await self.rest_status(token, self.lamp_living), 401)
+
+
+class FakeSmtpClient:
+    """Stands in for the SMTP integration's connection."""
+
+    def __init__(self):
+        self.sent = []
+        self.fail = False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def send_message(self, message):
+        if self.fail:
+            raise OSError("mail server down")
+        self.sent.append(message)
+
+
+class InviteTests(HaCase):
+    """The guest's own link: create extra logins for this stay only."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.hass.config.internal_url = "http://ha.test:8123"
+        self.smtp = FakeSmtpClient()
+        entry = SimpleNamespace(
+            data={"sender": "house@example.test", "sender_name": "The house"},
+            runtime_data=self.smtp,
+        )
+        patcher = patch.object(mail, "_smtp_entry", lambda hass: entry)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def open_stay(self, when=None, **options):
+        await self.setup_entry(**options)
+        self.calendar.events = [booking()]
+        await self.sync(when or at(25, 10))
+        sub = self.stay()
+        return sub, self.manager.info(sub.subentry_id)
+
+    def link(self, token):
+        return f"{BASE_URL}{INVITE_PATH}/{token}"
+
+    async def call(self, method, url, data=None, language="en"):
+        async with aiohttp.ClientSession() as session:
+            async with session.request(
+                method, url, data=data, headers={"Accept-Language": language}
+            ) as response:
+                return response.status, await response.text()
+
+    async def register(self, info, username="mum", password="correct horse", repeat=None):
+        return await self.call(
+            "POST",
+            self.link(info["invite_token"]),
+            {"username": username, "password": password, "password2": repeat or password},
+        )
+
+    async def set_stay(self, sub, **values):
+        self.hass.config_entries.async_update_subentry(self.entry, sub, data={**sub.data, **values})
+        await self.hass.async_block_till_done()
+        await self.sync()
+
+    async def test_the_link_shows_a_form_during_the_stay_and_nothing_before(self):
+        sub, info = await self.open_stay(at(23, 12))
+        self.assertEqual(info["status"], "upcoming")
+        status, page = await self.call("GET", self.link(info["invite_token"]))
+        self.assertEqual(status, 200)
+        self.assertNotIn("<form", page)
+        self.assertIn("opens", page)
+        status, _ = await self.register(info)
+        self.assertEqual(status, 200)  # the "not open yet" page, no login made
+        self.assertEqual(await self.guests(), [])
+
+        await self.sync(at(25, 10))
+        status, page = await self.call("GET", self.link(info["invite_token"]))
+        self.assertEqual(status, 200)
+        self.assertIn("<form", page)
+        self.assertIn("You can create 4 more", page)
+        status, page = await self.call("GET", self.link(info["invite_token"]), language="da-DK")
+        self.assertIn("Opret bruger", page)
+
+    async def test_a_guest_creates_logins_that_can_only_use_the_stay_group(self):
+        sub, info = await self.open_stay()
+        status, page = await self.register(info, "Mum", "correct horse")
+        self.assertEqual(status, 200, page)
+        self.assertIn("Login created", page)
+        self.assertIn("mum", page)
+        invited = [u for u in await self.guests() if u.name.endswith("(mum)")]
+        self.assertEqual(len(invited), 1)
+        (mum,) = invited
+        self.assertEqual([g.id for g in mum.groups], [info["group_id"]])
+        self.assertFalse(mum.is_admin)
+        self.assertTrue(mum.local_only)
+        self.assertTrue(mum.permissions.check_entity(self.lamp_living, "control"))
+        self.assertFalse(mum.permissions.check_entity(self.lamp_bedroom, "read"))
+        await async_get_provider(self.hass).async_validate_login("mum", "correct horse")
+        with self.assertRaises(InvalidAuth):
+            await async_get_provider(self.hass).async_validate_login("mum", "wrong password")
+        sidebar = (await async_user_store(self.hass, mum.id)).data["sidebar"]
+        self.assertEqual(sidebar["panelOrder"], ["lovelace", "calendar"])
+
+        token = await EndToEndTests.token_for(self, mum)
+        reply = await EndToEndTests.ws_call(self, token, {"type": "get_states"})
+        self.assertEqual({s["entity_id"] for s in reply["result"]}, {self.lamp_living, self.lock})
+
+    async def test_the_limit_is_enforced(self):
+        sub, info = await self.open_stay()
+        await self.set_stay(sub, invite_max_users=2)
+        self.assertEqual((await self.register(info, "one"))[0], 200)
+        self.assertEqual((await self.register(info, "two"))[0], 200)
+        before = len(await self.guests())
+        status, page = await self.register(info, "three")
+        self.assertEqual(status, 200)
+        self.assertIn("maximum", page)
+        self.assertEqual(len(await self.guests()), before)
+        status, page = await self.call("GET", self.link(info["invite_token"]))
+        self.assertNotIn("<form", page)
+
+    async def test_turned_off_with_zero(self):
+        sub, info = await self.open_stay()
+        await self.set_stay(sub, invite_max_users=0)
+        status, page = await self.call("GET", self.link(info["invite_token"]))
+        self.assertIn("turned off", page)
+        before = len(await self.guests())
+        await self.register(info, "sneaky")
+        self.assertEqual(len(await self.guests()), before)
+
+    async def test_bad_input_creates_nothing(self):
+        sub, info = await self.open_stay()
+        (auto,) = await self.guests()
+        taken = info["created"][0]["username"]
+        before = len(await self.guests())
+        cases = [
+            ("ab", "correct horse", None, "3 to 32"),  # username too short
+            ("has space", "correct horse", None, "3 to 32"),
+            ("fine", "short", None, "at least 8"),
+            ("fine", "correct horse", "different one", "not the same"),
+            (taken, "correct horse", None, "taken"),
+            (taken.upper(), "correct horse", None, "taken"),
+        ]
+        for username, password, repeat, message in cases:
+            status, page = await self.register(info, username, password, repeat)
+            self.assertEqual(status, 400, (username, page))
+            self.assertIn(message, page)
+        self.assertEqual(len(await self.guests()), before)
+        self.assertIsNotNone(auto)
+
+    async def test_a_wrong_link_is_refused_and_guessing_is_throttled(self):
+        sub, info = await self.open_stay()
+        status, _ = await self.call("GET", self.link("not-a-real-token"))
+        self.assertEqual(status, 404)
+        status, _ = await self.call("POST", self.link("x"), {"username": "a"})
+        self.assertEqual(status, 404)
+        for _ in range(18):
+            self.assertEqual((await self.call("GET", self.link("guess")))[0], 404)
+        status, _ = await self.call("GET", self.link("guess"))
+        self.assertEqual(status, 429)
+        status, _ = await self.call("GET", self.link(info["invite_token"]))
+        self.assertEqual(status, 429)
+
+    async def test_everything_disappears_when_the_stay_ends(self):
+        sub, info = await self.open_stay()
+        token = info["invite_token"]
+        await self.register(info, "mum")
+        self.assertEqual(len(await self.guests()), 2)
+        await self.sync(at(28, 11, 1))
+        self.assertEqual(await self.guests(), [])
+        status, _ = await self.call("GET", self.link(token))
+        self.assertEqual(status, 404)
+
+    async def test_the_window_closing_blocks_the_link_even_before_the_pass_runs(self):
+        sub, info = await self.open_stay()
+        self.clock["now"] = at(28, 11, 5).astimezone(ZoneInfo("UTC"))
+        status, page = await self.call("GET", self.link(info["invite_token"]))
+        self.assertIn("turned off", page)
+        await self.register(info, "late")
+        self.assertEqual(len(await self.guests()), 1)
+
+    async def test_an_admin_cannot_move_an_invited_login_to_a_wider_group(self):
+        sub, info = await self.open_stay()
+        await self.register(info, "mum")
+        (mum,) = [u for u in await self.guests() if u.name.endswith("(mum)")]
+        await self.hass.auth.async_update_user(mum, group_ids=[GROUP_ID_USER])
+        self.assertTrue(mum.permissions.check_entity(self.lamp_bedroom, "control"))
+        await self.sync()
+        self.assertEqual([g.id for g in mum.groups], [info["group_id"]])
+        self.assertFalse(mum.permissions.check_entity(self.lamp_bedroom, "control"))
+
+    async def test_the_host_notification_carries_the_link(self):
+        sub, info = await self.open_stay()
+        message = self.notes[-1]["message"]
+        self.assertIn(f"{INVITE_PATH}/{info['invite_token']}", message)
+        self.assertIn("up to 4 more", message)
+
+    async def test_invited_logins_survive_a_reload_of_the_integration(self):
+        sub, info = await self.open_stay()
+        await self.register(info, "mum")
+        await self.hass.config_entries.async_reload(self.entry.entry_id)
+        await self.hass.async_block_till_done()
+        self.manager = self.entry.runtime_data
+        await self.sync()
+        self.assertEqual(len(await self.guests()), 2)
+        again = self.manager.info(sub.subentry_id)
+        self.assertEqual([r["username"] for r in again["invited"]], ["mum"])
+        self.assertEqual(again["invite_token"], info["invite_token"])
+
+    # --- mail ---------------------------------------------------------------------------------
+
+    async def test_the_invitation_is_mailed_once_when_access_begins(self):
+        sub, info = await self.open_stay(at(23, 12))
+        await self.set_stay(sub, guest_email="guest@example.test")
+        self.assertEqual(self.smtp.sent, [])  # nothing before the stay starts
+        await self.sync(at(25, 10))
+        (message,) = self.smtp.sent
+        self.assertEqual(message["To"], "guest@example.test")
+        self.assertIn("house@example.test", message["From"])
+        body = message.get_content()
+        self.assertIn(
+            self.link(info["invite_token"]).replace(BASE_URL, "http://ha.test:8123"), body
+        )
+        self.assertIn("Hej!", body)
+        self.assertIn("Hello!", body)
+        self.assertIn("4", body)
+        self.assertIn("mailed to guest@example.test", self.notes[-1]["message"])
+        await self.sync()
+        await self.sync()
+        self.assertEqual(len(self.smtp.sent), 1)
+        self.assertTrue(self.manager.summary(sub.subentry_id)["invite_mailed"])
+
+    async def test_a_new_address_gets_a_new_mail(self):
+        sub, info = await self.open_stay()
+        await self.set_stay(sub, guest_email="first@example.test")
+        await self.set_stay(self.stay(), guest_email="second@example.test")
+        self.assertEqual(
+            [m["To"] for m in self.smtp.sent], ["first@example.test", "second@example.test"]
+        )
+
+    async def test_no_mail_without_an_address_or_when_switched_off(self):
+        sub, info = await self.open_stay()
+        await self.sync()
+        self.assertEqual(self.smtp.sent, [])
+        self.hass.config_entries.async_update_entry(
+            self.entry, options={**self.entry.options, "send_mail": False}
+        )
+        await self.hass.async_block_till_done()
+        await self.set_stay(self.stay(), guest_email="guest@example.test")
+        self.assertEqual(self.smtp.sent, [])
+
+    async def test_a_failing_mail_server_is_retried_a_few_times_then_the_host_is_told(self):
+        sub, info = await self.open_stay()
+        self.smtp.fail = True
+        await self.set_stay(sub, guest_email="guest@example.test")
+        for _ in range(8):
+            await self.sync()
+        self.assertEqual(self.manager.info(sub.subentry_id)["mail_attempts"], 5)
+        self.smtp.fail = False
+        await self.sync()
+        self.assertEqual(self.smtp.sent, [])  # given up, not hammering the server
+        await self.manager.async_resend_invite(sub.subentry_id)  # the button starts over
+        self.assertEqual(len(self.smtp.sent), 1)
+
+    async def test_resetting_credentials_gives_a_new_link_and_mails_it(self):
+        sub, info = await self.open_stay()
+        await self.set_stay(sub, guest_email="guest@example.test")
+        old = info["invite_token"]
+        self.assertEqual(len(self.smtp.sent), 1)
+        await self.manager.async_reset_credentials(sub.subentry_id)
+        new = self.manager.info(sub.subentry_id)["invite_token"]
+        self.assertNotEqual(old, new)
+        self.assertEqual((await self.call("GET", self.link(old)))[0], 404)
+        self.assertEqual((await self.call("GET", self.link(new)))[0], 200)
+        self.assertEqual(len(self.smtp.sent), 2)
+        self.assertIn(new, self.smtp.sent[1].get_content())
+
+    async def test_without_the_smtp_integration_nothing_is_sent_and_nothing_breaks(self):
+        sub, info = await self.open_stay()
+        with patch.object(mail, "_smtp_entry", lambda hass: None):
+            await self.set_stay(sub, guest_email="guest@example.test")
+        self.assertEqual(self.smtp.sent, [])
+        self.assertEqual(self.manager.info(sub.subentry_id)["mail_attempts"], 0)
+        await self.sync()  # SMTP is available again: the mail goes out now
+        self.assertEqual(len(self.smtp.sent), 1)
 
 
 class PersistenceTests(HaCase):

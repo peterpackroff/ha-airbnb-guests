@@ -10,6 +10,7 @@ from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers.typing import ConfigType
 
 from .const import DOMAIN, SERVICE_REFRESH
+from .invite import InviteView
 from .manager import GuestManager
 
 _LOGGER = logging.getLogger(__name__)
@@ -20,7 +21,8 @@ type AirbnbGuestsConfigEntry = ConfigEntry[GuestManager]
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Register the services once for the whole integration."""
+    """Register the services and the guests' invitation page once for the whole integration."""
+    hass.http.register_view(InviteView())
 
     async def _refresh(_call: ServiceCall) -> None:
         for entry in hass.config_entries.async_loaded_entries(DOMAIN):

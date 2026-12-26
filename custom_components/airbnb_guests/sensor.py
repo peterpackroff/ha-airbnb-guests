@@ -50,6 +50,8 @@ class StayStatusSensor(StayEntity, SensorEntity):
             "access_ends": info["ends"],
             "group": info["group"],
             "guest_logins": info["guests"],
+            "invited_logins": info["invited"],
+            "invitation_mailed": info["invite_mailed"],
             "lock_slot": info["lock_slot"],
             "locks": info["locks"],
         }

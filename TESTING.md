@@ -1,6 +1,6 @@
 # Local verification
 
-## Version 0.1.0
+## Version 0.2.0
 
 The integration was tested against a real, isolated Home Assistant **2026.12.1** (official stable container, image digest `sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630`, Python 3.14). Each test boots a full Home Assistant with the real frontend, HTTP server, calendar component, auth system and storage. The Airbnb calendar is a stand-in calendar entity; locks are stand-in services. No real household devices, guests or production Home Assistant are touched.
 
@@ -17,9 +17,11 @@ What the suite proves:
 - **Persistence.** The group, its policy and the membership survive a Home Assistant restart (a fresh auth store is loaded from the saved file). A reload of the integration does not duplicate logins. Deleting the integration removes everything it made.
 - **Setup and editing.** The setup flow, the options pages (including clearing optional fields and rejecting unsupported locks), adding and editing a stay by hand, and editing a calendar stay without losing its booking data.
 
+- **Invitations.** The real HTTP server serves the invitation page: closed before the stay and after it, a form during it, in Danish or English by the browser's language. A guest creates logins that belong only to the stay group, are never administrators, can log in, and see exactly the allowed entities over the real WebSocket. The limit, 0 = off, bad usernames and passwords, duplicates and wrong or guessed links (404, then blocked) are refused. Everything the guest created is deleted with the stay, an administrator moving such a login to a wider group is undone, and logins and link survive a reload. The invitation mail goes out once per address when access opens, again for a new address or the Send invitation button, is retried a few times when the mail server fails, is skipped without SMTP or an address, and **Reset credentials** gives a new link and kills the old one.
+
 ## Not tested
 
-Real Z-Wave JS, ZHA or Matter locks, a real Airbnb feed, the Home Assistant Companion app, a physical browser session and future Home Assistant versions have not been tested. The Matter calls follow the documented service fields but were only checked against a stand-in. The sidebar settings use the frontend's stored user data keys (`sidebar` and `core.default_panel`); they were checked in storage, not in a rendered sidebar. Test with a manual stay first (see `INSTALL_DA.md`).
+A real mail server (the SMTP connection is a stand-in), the link from outside the house through Nabu Casa, real Z-Wave JS, ZHA or Matter locks, a real Airbnb feed, the Home Assistant Companion app, a physical browser session and future Home Assistant versions have not been tested. The Matter calls follow the documented service fields but were only checked against a stand-in. The sidebar settings use the frontend's stored user data keys (`sidebar` and `core.default_panel`); they were checked in storage, not in a rendered sidebar. Test with a manual stay first (see `INSTALL_DA.md`).
 
 ## Reproduce
 

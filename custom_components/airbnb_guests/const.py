@@ -35,6 +35,8 @@ CONF_PIN_LENGTH = "pin_length"
 CONF_SET_SCRIPT = "set_script"
 CONF_CLEAR_SCRIPT = "clear_script"
 CONF_NOTIFY = "notify"
+CONF_INVITE_MAX = "invite_max_users"
+CONF_SEND_MAIL = "send_mail"
 
 PIN_MODE_RANDOM = "random"
 PIN_MODE_PHONE = "phone_last4"
@@ -62,6 +64,8 @@ DEFAULTS: dict[str, object] = {
     CONF_SET_SCRIPT: "",
     CONF_CLEAR_SCRIPT: "",
     CONF_NOTIFY: "",
+    CONF_INVITE_MAX: 4,
+    CONF_SEND_MAIL: True,
 }
 
 # --- per stay (config subentry data) ----------------------------------------------------------
@@ -83,6 +87,11 @@ ST_ENTITIES = "extra_entities"
 ST_START_OFFSET = "start_offset"
 ST_END_OFFSET = "end_offset"
 ST_PIN = "pin"
+ST_EMAIL = "guest_email"
+ST_INVITE_MAX = "invite_max_users"
+
+INVITE_PATH = "/api/airbnb_guests/invite"
+MAIL_ATTEMPTS = 5  # the invitation mail is tried this many times, then given up on
 
 SOURCE_CALENDAR = "calendar"
 SOURCE_MANUAL = "manual"

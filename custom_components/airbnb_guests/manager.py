@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
+import re
+import secrets
 from collections.abc import Callable
 from datetime import datetime, time, timedelta
 from types import MappingProxyType
@@ -20,12 +23,13 @@ from homeassistant.helpers.event import (
     async_track_point_in_utc_time,
     async_track_time_interval,
 )
+from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 from homeassistant.util import slugify
 
-from . import access, locks
+from . import access, locks, mail
 from .const import (
     CALENDAR_FIELDS,
     CONF_AREAS,
@@ -37,6 +41,7 @@ from .const import (
     CONF_ENTITIES,
     CONF_GUESTS,
     CONF_IGNORE_TITLES,
+    CONF_INVITE_MAX,
     CONF_LOCAL_ONLY,
     CONF_LOCKS,
     CONF_LOOKAHEAD_DAYS,
@@ -44,12 +49,15 @@ from .const import (
     CONF_ONLY_TITLES,
     CONF_PIN_LENGTH,
     CONF_PIN_MODE,
+    CONF_SEND_MAIL,
     CONF_SLOT_COUNT,
     CONF_SLOT_FIRST,
     CONF_START_OFFSET,
     CONF_USER_PREFIX,
     DEFAULTS,
     DOMAIN,
+    INVITE_PATH,
+    MAIL_ATTEMPTS,
     MISSING_SYNCS_BEFORE_REMOVAL,
     PIN_MODE_PHONE,
     POLL_INTERVAL,
@@ -57,9 +65,11 @@ from .const import (
     SOURCE_CALENDAR,
     ST_AREAS,
     ST_DASHBOARDS,
+    ST_EMAIL,
     ST_END_OFFSET,
     ST_ENTITIES,
     ST_GUESTS,
+    ST_INVITE_MAX,
     ST_PHONE,
     ST_PIN,
     ST_SOURCE,
@@ -83,6 +93,19 @@ _LOGGER = logging.getLogger(__name__)
 STATUS_UPCOMING = "upcoming"
 STATUS_ACTIVE = "active"
 
+_USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,31}$")
+MIN_PASSWORD = 8
+MAX_PASSWORD = 128
+
+
+class InviteError(Exception):
+    """A guest's attempt to create a login was refused. `code` says why."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
 _TEXT = {
     "en": {
         "title": "Airbnb guests: {stay}",
@@ -92,6 +115,12 @@ _TEXT = {
         "pin_pending": "Door code `{pin}` could not be written yet to: {locks}. Retrying.",
         "no_login": "No guest login was created for this stay.",
         "reset": "Use the *Reset credentials* button on the stay's device to issue new ones.",
+        "invite": (
+            "Invitation link (the guest can create up to {n} more logins, "
+            "only during the stay): {url}"
+        ),
+        "invite_mailed": "The invitation was mailed to {email}.",
+        "invite_failed": "The invitation could not be mailed to {email}. Send the link yourself.",
     },
     "da": {
         "title": "Airbnb-gæster: {stay}",
@@ -101,8 +130,32 @@ _TEXT = {
         "pin_pending": "Dørkoden `{pin}` kunne endnu ikke skrives til: {locks}. Prøver igen.",
         "no_login": "Der blev ikke oprettet nogen gæstelogin til dette ophold.",
         "reset": "Brug knappen *Reset credentials* på opholdets enhed for at udstede nye.",
+        "invite": (
+            "Invitationslink (gæsten kan selv oprette op til {n} brugere mere, "
+            "kun under opholdet): {url}"
+        ),
+        "invite_mailed": "Invitationen blev sendt på mail til {email}.",
+        "invite_failed": "Invitationen kunne ikke sendes på mail til {email}. Send linket selv.",
     },
 }
+
+_MAIL = {
+    "en": (
+        "Hello!\n\n"
+        "You are invited to the house's Home Assistant for your stay ({begin} – {end}).\n\n"
+        "Create your own login here:\n{url}\n\n"
+        "You can create up to {n} logins, for example for the people you travel with. "
+        "The link works only during your stay, and every login is deleted when it ends."
+    ),
+    "da": (
+        "Hej!\n\n"
+        "Du er inviteret til husets Home Assistant under dit ophold ({begin} – {end}).\n\n"
+        "Opret din egen bruger her:\n{url}\n\n"
+        "Du kan oprette op til {n} brugere, fx til dem, du rejser med. "
+        "Linket virker kun under dit ophold, og alle brugere slettes, når det slutter."
+    ),
+}
+MAIL_SUBJECT = "Adgang til huset / Access to the house"
 
 
 def stay_defaults(settings: dict[str, Any]) -> dict[str, Any]:
@@ -116,6 +169,8 @@ def stay_defaults(settings: dict[str, Any]) -> dict[str, Any]:
         ST_START_OFFSET: int(settings[CONF_START_OFFSET]),
         ST_END_OFFSET: int(settings[CONF_END_OFFSET]),
         ST_PIN: "",
+        ST_EMAIL: "",
+        ST_INVITE_MAX: int(settings[CONF_INVITE_MAX]),
     }
 
 
@@ -131,6 +186,10 @@ def _new_info() -> dict[str, Any]:
         "missing": 0,
         "uid": None,
         "source": None,
+        "invite_token": None,
+        "invited": [],
+        "invite_sent_to": None,
+        "mail_attempts": 0,
     }
 
 
@@ -192,6 +251,7 @@ class GuestManager:
         ids: set[str] = set()
         for info in self.data["stays"].values():
             ids.update(rec["user_id"] for rec in info["created"])
+            ids.update(rec["user_id"] for rec in info["invited"])
             ids.update(info["attached"])
         return ids
 
@@ -449,6 +509,8 @@ class GuestManager:
             return False
 
         info["group_id"] = info["group_id"] or f"{DOMAIN}_{sid}"
+        if not info["invite_token"]:
+            info["invite_token"] = secrets.token_urlsafe(24)
         access.async_ensure_group(
             self.hass, info["group_id"], self._group_name(sub), self._entity_ids(sub)
         )
@@ -474,6 +536,11 @@ class GuestManager:
             if await self.hass.auth.async_get_user(rec["user_id"]) is not None:
                 alive.append(rec)
         info["created"] = alive
+        info["invited"] = [
+            rec
+            for rec in info["invited"]
+            if await self.hass.auth.async_get_user(rec["user_id"]) is not None
+        ]
         for rec in sorted(alive, key=lambda r: r["index"], reverse=True):
             if rec["index"] > wanted:
                 await self._remove_created(info, rec)
@@ -499,7 +566,11 @@ class GuestManager:
                 _LOGGER.warning("Cannot attach %s to %s: %s", user.name, sub.title, err)
 
         # 3. keep everybody in the stay group only, and show only the chosen dashboards
-        member_ids = [rec["user_id"] for rec in info["created"]] + list(info["attached"])
+        member_ids = (
+            [rec["user_id"] for rec in info["created"]]
+            + [rec["user_id"] for rec in info["invited"]]
+            + list(info["attached"])
+        )
         dashboards = list(self.stay_value(sub, ST_DASHBOARDS))
         for user_id in member_ids:
             await access.async_set_groups(self.hass, user_id, group_id)
@@ -508,6 +579,9 @@ class GuestManager:
 
         # 4. the door code
         retry, code_changed = await self._sync_locks(sub, info, settings)
+
+        # 5. the invitation mail (once per address)
+        retry |= await self._send_invite(sub, info, settings)
 
         if fresh or code_changed or not was_active:
             await self._announce(sub, info, settings, fresh)
@@ -551,6 +625,13 @@ class GuestManager:
             _LOGGER.error("Not removing %s: %s", rec["username"], err)
         info["created"] = [r for r in info["created"] if r is not rec]
 
+    async def _remove_invited(self, info: dict[str, Any], rec: dict[str, Any]) -> None:
+        try:
+            await access.async_remove_guest(self.hass, rec["user_id"])
+        except access.AccessError as err:
+            _LOGGER.error("Not removing %s: %s", rec["username"], err)
+        info["invited"] = [r for r in info["invited"] if r is not rec]
+
     async def _deactivate(self, sid: str, sub: ConfigSubentry | None) -> None:
         """Remove everything that gives access, but keep the stay and its group."""
         info = self.data["stays"].get(sid)
@@ -558,6 +639,10 @@ class GuestManager:
             return
         for rec in list(info["created"]):
             await self._remove_created(info, rec)
+        for rec in list(info["invited"]):
+            await self._remove_invited(info, rec)
+        info["invite_sent_to"] = None
+        info["mail_attempts"] = 0
         for user_id, backup in list(info["attached"].items()):
             await access.async_restore_user(self.hass, user_id, backup)
             info["attached"].pop(user_id, None)
@@ -671,6 +756,156 @@ class GuestManager:
         self.data["pending_clears"] = remaining
         return bool(remaining)
 
+    # --- invitations --------------------------------------------------------------------------
+
+    def find_invite(self, token: str) -> str | None:
+        """The stay an invitation link belongs to (compared in constant time)."""
+        wanted = token.encode()
+        found = None
+        for sid in self.stays():
+            stored = (self.data["stays"].get(sid) or {}).get("invite_token")
+            if stored and hmac.compare_digest(stored.encode(), wanted):
+                found = sid
+        return found
+
+    def invite_link(self, info: dict[str, Any]) -> str | None:
+        """The full link to give a guest (the address Home Assistant can be reached on)."""
+        token = info.get("invite_token")
+        if not token:
+            return None
+        try:
+            base = get_url(self.hass, prefer_external=True, allow_cloud=True, allow_internal=True)
+        except NoURLAvailableError:
+            base = ""
+        return f"{base}{INVITE_PATH}/{token}"
+
+    def invite_status(self, sid: str) -> dict[str, Any]:
+        """Whether a guest can create logins on this stay's invitation page right now."""
+        sub = self.stays().get(sid)
+        info = self.data["stays"].get(sid)
+        window = self.window(sub) if sub else None
+        limit = int(self.stay_value(sub, ST_INVITE_MAX)) if sub else 0
+        used = len(info["invited"]) if info else 0
+        now = self._now()
+        if sub is None or info is None or window is None or limit <= 0 or now >= window[1]:
+            state = "off"
+        elif (
+            now < window[0]
+            or not info["group_id"]
+            or not access.group_exists(self.hass, info["group_id"])
+        ):
+            state = "not_yet"
+        elif used >= limit:
+            state = "full"
+        else:
+            state = "open"
+        return {
+            "state": state,
+            "begins": window[0] if window else None,
+            "ends": window[1] if window else None,
+            "remaining": max(limit - used, 0),
+        }
+
+    async def async_register_invited(
+        self, sid: str, username: str, password: str, password2: str
+    ) -> dict[str, Any]:
+        """A guest creates one more login for their own stay. Raises InviteError if refused."""
+        username = username.strip().lower()
+        if not _USERNAME_RE.match(username):
+            raise InviteError("username")
+        if not MIN_PASSWORD <= len(password) <= MAX_PASSWORD:
+            raise InviteError("password_short")
+        if password != password2:
+            raise InviteError("password_mismatch")
+        async with self._run_lock:
+            status = self.invite_status(sid)
+            if status["state"] in ("off", "full"):
+                raise InviteError(status["state"])
+            if status["state"] != "open":
+                raise InviteError("closed")
+            if access.username_taken(self.hass, username):
+                raise InviteError("taken")
+            sub = self.stays()[sid]
+            info = self.data["stays"][sid]
+            settings = self.settings
+            prefix = str(settings[CONF_USER_PREFIX]).strip() or "Airbnb"
+            try:
+                user = await access.async_create_guest(
+                    self.hass,
+                    name=f"{prefix} {guest_label(dict(sub.data))} ({username})",
+                    username=username,
+                    password=password,
+                    group_id=info["group_id"],
+                    local_only=bool(settings[CONF_LOCAL_ONLY]),
+                )
+            except access.AccessError as err:
+                _LOGGER.warning("Invitation login for %s refused: %s", sub.title, err)
+                raise InviteError("closed") from err
+            info["invited"].append({"user_id": user.id, "username": username})
+            if dashboards := list(self.stay_value(sub, ST_DASHBOARDS)):
+                await access.async_apply_panels(self.hass, user.id, dashboards)
+            await self._store.async_save(self.data)
+        for listener in list(self.listeners):
+            listener()
+        return {"username": username, "local_only": bool(settings[CONF_LOCAL_ONLY])}
+
+    async def _send_invite(
+        self, sub: ConfigSubentry, info: dict[str, Any], settings: dict[str, Any]
+    ) -> bool:
+        """Mail the invitation link to the guest's address. Returns True if it should be retried."""
+        address = str(self.stay_value(sub, ST_EMAIL) or "").strip()
+        if (
+            not address
+            or not settings[CONF_SEND_MAIL]
+            or int(self.stay_value(sub, ST_INVITE_MAX)) <= 0
+            or info["invite_sent_to"] == address
+            or info["mail_attempts"] >= MAIL_ATTEMPTS
+        ):
+            return False
+        link = self.invite_link(info)
+        window = self.window(sub)
+        if not mail.available(self.hass) or link is None or not link.startswith("http"):
+            _LOGGER.warning(
+                "Invitation for %s not mailed: set up the SMTP integration and a web address "
+                "for Home Assistant (Settings → System → Network)",
+                sub.title,
+            )
+            return False
+        if window is None:
+            return False
+        local = "da" if str(self.hass.config.language).startswith("da") else "en"
+        other = "en" if local == "da" else "da"
+        fields = {
+            "begin": dt_util.as_local(window[0]).strftime("%d/%m %H:%M"),
+            "end": dt_util.as_local(window[1]).strftime("%d/%m %H:%M"),
+            "url": link,
+            "n": int(self.stay_value(sub, ST_INVITE_MAX)),
+        }
+        body = "\n\n---\n\n".join(_MAIL[lang].format(**fields) for lang in (local, other))
+        try:
+            await mail.async_send(self.hass, address, MAIL_SUBJECT, body)
+        except mail.MailError as err:
+            info["mail_attempts"] += 1
+            _LOGGER.warning("Invitation for %s not mailed: %s", sub.title, err)
+            return info["mail_attempts"] < MAIL_ATTEMPTS
+        info["invite_sent_to"] = address
+        info["mail_attempts"] = 0
+        return False
+
+    async def async_resend_invite(self, sid: str) -> None:
+        """Mail the invitation again (the button on the stay)."""
+        async with self._run_lock:
+            sub = self.stays().get(sid)
+            info = self.data["stays"].get(sid)
+            if sub is None or info is None or info["status"] != STATUS_ACTIVE:
+                return
+            info["invite_sent_to"] = None
+            info["mail_attempts"] = 0
+            await self._send_invite(sub, info, self.settings)
+            await self._store.async_save(self.data)
+        for listener in list(self.listeners):
+            listener()
+
     # --- credentials --------------------------------------------------------------------------
 
     async def async_reset_credentials(self, sid: str) -> None:
@@ -693,6 +928,11 @@ class GuestManager:
             if not str(self.stay_value(sub, ST_PIN) or "").strip():
                 info["pin"] = None
             _, _ = await self._sync_locks(sub, info, self.settings)
+            # the old invitation link stops working; the guest gets a new one
+            info["invite_token"] = secrets.token_urlsafe(24)
+            info["invite_sent_to"] = None
+            info["mail_attempts"] = 0
+            await self._send_invite(sub, info, self.settings)
             await self._announce(sub, info, self.settings, fresh)
             await self._store.async_save(self.data)
         for listener in list(self.listeners):
@@ -737,6 +977,14 @@ class GuestManager:
                 )
             if waiting:
                 lines.append(text["pin_pending"].format(pin=info["pin"], locks=", ".join(waiting)))
+        invite_max = int(self.stay_value(sub, ST_INVITE_MAX))
+        if invite_max > 0 and (link := self.invite_link(info)):
+            lines.append(text["invite"].format(n=invite_max, url=link))
+            address = str(self.stay_value(sub, ST_EMAIL) or "").strip()
+            if address and info["invite_sent_to"] == address:
+                lines.append(text["invite_mailed"].format(email=address))
+            elif address and info["mail_attempts"] >= MAIL_ATTEMPTS:
+                lines.append(text["invite_failed"].format(email=address))
         lines.append(text["reset"])
         title = text["title"].format(stay=sub.title)
         message = "\n\n".join(lines)
@@ -791,6 +1039,8 @@ class GuestManager:
             "ends": window[1] if window else None,
             "group": self._group_name(sub) if sub else None,
             "guests": [rec["username"] for rec in info["created"]],
+            "invited": [rec["username"] for rec in info["invited"]],
+            "invite_mailed": bool(info["invite_sent_to"]),
             "attached_users": list(info["attached"]),
             "lock_slot": info["slot"],
             "locks": list(info["locks"]),
