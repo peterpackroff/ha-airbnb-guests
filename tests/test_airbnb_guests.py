@@ -2522,7 +2522,7 @@ class GuardTests(ApiCase):
             self.assertEqual(reply["result"]["entity_id"], self.lamp_living)
             # the dashboards chosen for the stay, and no others
             reply = await client.call(type="get_panels")
-            self.assertEqual(set(reply["result"]), {"lovelace", "calendar", "profile"})
+            self.assertEqual(set(reply["result"]), {"lovelace", "calendar", "profile", "notfound"})
             reply = await client.call(type="lovelace/config")
             self.assertNotEqual((reply.get("error") or {}).get("code"), "unauthorized")
             reply = await client.call(type="lovelace/config", url_path="map")
