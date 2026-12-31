@@ -61,6 +61,8 @@ _LOGGER = logging.getLogger(__name__)
 DATA = f"{DOMAIN}_guard"
 GROUP_PREFIX = f"{DOMAIN}_"
 RECHECK = timedelta(seconds=30)
+BUILT_IN_DASHBOARDS = frozenset({"lovelace", "home", "light", "climate", "security"})
+ALWAYS_PANELS = frozenset({"profile", "notfound"})  # the user's own page, and "no such page"
 _MARK = "_airbnb_guests_guard"
 _WS = "websocket_api"
 
@@ -134,8 +136,9 @@ def guest_scope(hass: HomeAssistant, user: User) -> Scope:
         areas=frozenset(areas),
         floors=frozenset(floors),
         labels=frozenset(labels),
-        # no dashboard chosen for the stay: the guest gets the default one only
-        dashboards=frozenset(dashboards or {"lovelace"}),
+        # no dashboard chosen for the stay: Home Assistant's own overview pages only, which
+        # the browser builds from the entities the guest can see
+        dashboards=frozenset(dashboards or BUILT_IN_DASHBOARDS),
     )
 
 
@@ -498,7 +501,7 @@ def _rule_panels(
     if not answered or not isinstance(result, dict):
         _refuse(connection, msg)
         return
-    allowed = scope.dashboards | {"profile"}
+    allowed = scope.dashboards | ALWAYS_PANELS
     connection.send_result(
         msg["id"], {key: panel for key, panel in result.items() if key in allowed}
     )
