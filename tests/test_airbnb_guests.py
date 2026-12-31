@@ -16,6 +16,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import aiohttp
+from aiohttp import web
 from aiohttp.web_urldispatcher import StaticResource
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -49,6 +50,7 @@ from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
+from homeassistant.setup import async_setup_component
 
 TZ = ZoneInfo("Europe/Copenhagen")
 UTC = ZoneInfo("UTC")
@@ -2710,6 +2712,40 @@ class GuardTests(ApiCase):
             reply = await client.call(type="config/entity_registry/list")
             self.assertGreater(len(reply["result"]), 3)
             self.assertEqual((await self.http(anna, "GET", "/api/config"))[0], 200)
+
+    async def test_the_phone_app_of_a_guest_answers_nothing(self):
+        from homeassistant.components import webhook
+
+        await self.house()
+        self.assertTrue(await async_setup_component(self.hass, "webhook", {}))
+
+        async def app_hook(hass, webhook_id, request):
+            return web.Response(text="swordfish")
+
+        for webhook_id in ("guest-phone", "kid-phone"):
+            webhook.async_register(self.hass, "mobile_app", "Phone", webhook_id, app_hook)
+        before = self.hass.data["webhook"]["guest-phone"]
+        phones = {"guest-phone": self.guest.id, "kid-phone": self.kid.id}
+        entries = self.hass.config_entries.async_entries
+
+        def with_phones(domain=None, *args, **kwargs):
+            if domain != "mobile_app":
+                return entries(domain, *args, **kwargs)
+            return [
+                SimpleNamespace(data={"webhook_id": hook, "user_id": user})
+                for hook, user in phones.items()
+            ]
+
+        with patch.object(self.hass.config_entries, "async_entries", side_effect=with_phones):
+            guard.async_refresh(self.hass)
+            status, text = await self.http(None, "POST", "/api/webhook/guest-phone")
+            self.assertEqual(status, 403)
+            self.assertNotIn("swordfish", text)
+            self.assertEqual(
+                await self.http(None, "POST", "/api/webhook/kid-phone"), (200, "swordfish")
+            )
+        guard.async_uninstall(self.hass)
+        self.assertIs(self.hass.data["webhook"]["guest-phone"], before)
 
     async def test_the_guard_wraps_once_follows_new_commands_and_leaves_no_trace_when_unloaded(
         self,
