@@ -189,6 +189,12 @@ class HaCase(unittest.IsolatedAsyncioTestCase):
 
         self.hass.services.async_register("zwave_js", "set_lock_usercode", set_code)
         self.hass.services.async_register("zwave_js", "clear_lock_usercode", clear_code)
+        self.pushed = []  # what reaches the host's phone
+
+        async def push(call):
+            self.pushed.append(call.data["message"])
+
+        self.hass.services.async_register("notify", "phone", push)
 
     async def asyncTearDown(self):
         await self.hass.async_stop()
@@ -222,6 +228,7 @@ class HaCase(unittest.IsolatedAsyncioTestCase):
             "area_ids": [self.living],
             "dashboards": ["lovelace", "calendar"],
             "extra_entities": [self.lock],
+            "notify": "notify.phone",
         }
         defaults.update(options)
         self.hass.config_entries.async_update_entry(
@@ -247,14 +254,14 @@ class HaCase(unittest.IsolatedAsyncioTestCase):
         return [u for u in users if u.id != self.owner.id and not u.system_generated]
 
     def credentials(self):
-        message = self.notes[-1]["message"]
+        message = self.pushed[-1]
         return {
             "username": re.search(r"username `([^`]+)`", message).group(1),
             "password": re.search(r"password `([^`]+)`", message).group(1),
         }
 
     def pin(self):
-        match = re.search(r"Door code: `(\d+)`", self.notes[-1]["message"])
+        match = re.search(r"Door code: `(\d+)`", self.pushed[-1])
         return match.group(1) if match else None
 
 
@@ -1111,11 +1118,26 @@ class InviteTests(HaCase):
         self.assertEqual([g.id for g in mum.groups], [info["group_id"]])
         self.assertFalse(mum.permissions.check_entity(self.lamp_bedroom, "control"))
 
-    async def test_the_host_notification_carries_the_link(self):
+    async def test_only_the_host_gets_the_link_and_the_password(self):
         sub, info = await self.open_stay()
-        message = self.notes[-1]["message"]
+        message = self.pushed[-1]
         self.assertIn(f"{INVITE_PATH}/{info['invite_token']}", message)
         self.assertIn("up to 4 more", message)
+        shown = self.notes[-1]["message"]
+        self.assertIn("sent to your notify service", shown)
+        for secret in (info["invite_token"], self.credentials()["password"]):
+            self.assertNotIn(secret, shown)
+
+    async def test_without_a_notify_service_no_secret_is_shown(self):
+        await self.setup_entry(notify="")
+        self.calendar.events = [booking()]
+        await self.sync(at(25, 10))
+        await self.sync(at(25, 16))
+        self.assertEqual(self.pushed, [])
+        shown = self.notes[-1]["message"]
+        self.assertIn("not shown here", shown)
+        self.assertNotIn("password `", shown)
+        self.assertNotIn(INVITE_PATH, shown)
 
     async def test_invited_logins_survive_a_reload_of_the_integration(self):
         sub, info = await self.open_stay()
@@ -1146,7 +1168,7 @@ class InviteTests(HaCase):
         self.assertIn("Hej!", body)
         self.assertIn("Hello!", body)
         self.assertIn("4", body)
-        self.assertIn("mailed to guest@example.test", self.notes[-1]["message"])
+        self.assertIn("mailed to guest@example.test", self.pushed[-1])
         await self.sync()
         await self.sync()
         self.assertEqual(len(self.smtp.sent), 1)
@@ -1196,6 +1218,15 @@ class InviteTests(HaCase):
         self.assertEqual((await self.call("GET", self.link(new)))[0], 200)
         self.assertEqual(len(self.smtp.sent), 2)
         self.assertIn(new, self.smtp.sent[1].get_content())
+
+    async def test_resetting_credentials_deletes_the_logins_made_on_the_invitation_page(self):
+        sub, info = await self.open_stay()
+        await self.register(info, "mum")
+        self.assertEqual(len(await self.guests()), 2)
+        await self.manager.async_reset_credentials(sub.subentry_id)
+        self.assertEqual(len(await self.guests()), 1)
+        self.assertEqual(self.manager.info(sub.subentry_id)["invited"], [])
+        self.assertEqual(self.manager.invite_status(sub.subentry_id)["state"], "open")
 
     async def test_without_the_smtp_integration_nothing_is_sent_and_nothing_breaks(self):
         sub, info = await self.open_stay()

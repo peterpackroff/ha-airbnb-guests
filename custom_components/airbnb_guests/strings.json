@@ -88,7 +88,7 @@
       },
       "notifications": {
         "title": "Messages",
-        "description": "Logins, door codes and the invitation link always appear as a notification in Home Assistant. Optionally also send them to a notify service.",
+        "description": "Logins, door codes and the invitation link are sent only to this notify service. Home Assistant notifications can be read by guests, so they never show them.",
         "data": {
           "notify": "Notify service (for example notify.mobile_app_phone)",
           "send_mail": "Mail the invitation to the guest"

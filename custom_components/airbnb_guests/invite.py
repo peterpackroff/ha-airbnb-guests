@@ -19,6 +19,7 @@ from .manager import GuestManager, InviteError
 _MAX_BODY = 4096
 _FAIL_WINDOW = 600  # seconds
 _FAIL_LIMIT = 20  # wrong links from one address within the window
+_MAX_ADDRESSES = 10_000  # most addresses remembered at once
 
 _HEADERS = {
     "Cache-Control": "no-store",
@@ -170,7 +171,16 @@ class InviteView(HomeAssistantView):
         return len(recent) >= _FAIL_LIMIT
 
     def _fail(self, who: str) -> None:
-        self._failures.setdefault(who, []).append(time.monotonic())
+        now = time.monotonic()
+        times = self._failures.pop(who, [])
+        times.append(now)
+        self._failures[who] = times  # the dict stays ordered by latest failure
+        while self._failures:
+            oldest = next(iter(self._failures))
+            fresh = now - self._failures[oldest][-1] < _FAIL_WINDOW
+            if fresh and len(self._failures) <= _MAX_ADDRESSES:
+                break
+            del self._failures[oldest]
 
     @staticmethod
     def _find(hass: HomeAssistant, token: str) -> tuple[GuestManager, str] | None:

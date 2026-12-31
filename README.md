@@ -15,10 +15,10 @@ Needs Home Assistant **2026.12.1 or newer**.
 1. Add your Airbnb iCal link with the built-in **Remote Calendar** integration (Airbnb: *Calendar → Availability → Connect calendars → Export calendar*).
 2. Add **Airbnb Guests** under **Settings → Devices & services** and pick that calendar.
 3. Each booking appears as a **stay** (a sub-entry of the integration) with a status sensor and a **Reset credentials** button.
-4. At check-in (plus start offset) the group's guest logins are created and a notification shows each username and password and the door code. Optionally the same message goes to a notify service.
+4. At check-in (plus start offset) the group's guest logins are created and your notify service receives each username and password and the door code. Guests can read Home Assistant notifications, so secrets never appear there.
 5. At check-out (plus end offset) every login (including the ones the guest created), the group and the door code are removed. Guests who are signed in are signed out.
 
-Airbnb has no API for private hosts, so the iCal link is the only source and the integration cannot write to guests through Airbnb. It gives you the invitation link in the notification, and mails it if you type the guest's address on the stay (see *Invitations*).
+Airbnb has no API for private hosts, so the iCal link is the only source and the integration cannot write to guests through Airbnb. It sends you the invitation link through your notify service, and mails it if you type the guest's address on the stay (see *Invitations*).
 
 Airbnb calendars contain **dates only**, no guest names and no e-mail addresses. Check-in and check-out times are therefore settings (default 15:00 and 11:00), and the logins are named after the reservation code, for example `Airbnb HMABC12345`. If the booking has a phone number, its last 4 digits can be used as the door code.
 
@@ -31,7 +31,7 @@ Airbnb calendars contain **dates only**, no guest names and no e-mail addresses.
 | Calendar, times and offsets | Calendar, check-in/out time, start/end offset, how far ahead stays are created, number of guest logins, how many logins a guest may create themselves, whether guests may only log in from the home network |
 | Default access for new stays | Areas, dashboards and extra entities (for example the door lock) |
 | Door codes | Locks, slot range, PIN type and length, scripts for unsupported locks |
-| Messages | An optional notify service that also receives logins and codes, and whether the invitation is mailed to the guest |
+| Messages | The notify service that receives logins and codes (needed to see them), and whether the invitation is mailed to the guest |
 
 Every new stay starts as a **copy** of these defaults, so changing a default never rewrites a stay that already exists.
 
@@ -51,13 +51,13 @@ Changes apply immediately. Deleting a stay removes its logins, group and door co
 
 ## Invitations
 
-Each stay has a secret link (`…/api/airbnb_guests/invite/<token>`). It is shown in the stay's notification and, when the guest's e-mail is set on the stay, mailed to them when access opens. The mail is bilingual (Danish and English).
+Each stay has a secret link (`…/api/airbnb_guests/invite/<token>`). It is sent to your notify service and, when the guest's e-mail is set on the stay, mailed to them when access opens. The mail is bilingual (Danish and English).
 
 - The page asks for a username and a password and creates a login in **that stay's group only**: same areas, same dashboards, never an administrator. The guest can create up to the limit you set (default 4); 0 turns it off for the stay.
 - The page works **only while access is open**. Before that it says when it opens; after that the link is gone. Every login a guest created is deleted with the stay.
 - The link works from outside the house when Home Assistant has an external address (Nabu Casa or your own). The mail uses that address, else the internal one.
-- The token is long and random, wrong links are refused, and a burst of wrong guesses from one address is blocked for ten minutes. **Reset credentials** gives the stay a new link, so the old one stops working.
-- Mail is sent through the **SMTP** integration (Settings → Devices & services). It is tried a few times, and **Send invitation** on the stay sends it again. If SMTP is not set up the link is only in the notification.
+- The token is long and random, wrong links are refused, and a burst of wrong guesses from one address is blocked for ten minutes. **Reset credentials** gives the stay a new link, so the old one stops working, and deletes every login made on the page.
+- Mail is sent through the **SMTP** integration (Settings → Devices & services). It is tried a few times, and **Send invitation** on the stay sends it again. If SMTP is not set up only your notify service gets the link.
 - Logins made on the page follow the *home network only* setting. Turn that off in *Calendar, times and offsets* if guests should log in from outside.
 
 ## What a guest can and cannot do
@@ -96,7 +96,7 @@ If a lock cannot be reached the write is retried every minute. If a **wipe** fai
 
 ## Credentials
 
-Passwords exist in plain text only in the notification (and optional notify message) created when access opens, and in the notification there is also the invitation link. Passwords a guest chooses on the invitation page are never shown to you. Home Assistant stores nothing but a hash. If a notification is lost or a guest should be locked out, press **Reset credentials** on the stay: new passwords and a new door code are issued and everything signed in is signed out. Passwords and codes are never put in entity attributes.
+Passwords, door codes and the invitation link exist in plain text only in the notify message sent when access opens; the Home Assistant notification never shows them. Passwords a guest chooses on the invitation page are never shown to you. Home Assistant stores nothing but a hash. If the message is lost or a guest should be locked out, press **Reset credentials** on the stay: new passwords and a new door code are issued and everything signed in is signed out. Passwords and codes are never put in entity attributes.
 
 ## Services
 

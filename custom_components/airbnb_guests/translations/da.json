@@ -88,7 +88,7 @@
       },
       "notifications": {
         "title": "Beskeder",
-        "description": "Logins, dørkoder og invitationslinket vises altid som en notifikation i Home Assistant. Du kan også sende dem til en notify-tjeneste.",
+        "description": "Logins, dørkoder og invitationslinket sendes kun til denne notify-tjeneste. Gæster kan læse Home Assistants notifikationer, så de vises aldrig der.",
         "data": {
           "notify": "Notify-tjeneste (fx notify.mobile_app_telefon)",
           "send_mail": "Send invitationen på mail til gæsten"
