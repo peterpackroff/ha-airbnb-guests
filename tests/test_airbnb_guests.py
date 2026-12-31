@@ -1,6 +1,7 @@
 """Run against real Home Assistant in local Docker; no hardware or real guests are touched."""
 
 import asyncio
+import contextlib
 import copy
 import json
 import logging
@@ -15,10 +16,11 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import aiohttp
+from aiohttp.web_urldispatcher import StaticResource
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from custom_components.airbnb_guests import access, locks, mail
+from custom_components.airbnb_guests import access, guard, locks, mail
 from custom_components.airbnb_guests.const import DOMAIN, INVITE_PATH
 from custom_components.airbnb_guests.manager import (
     NOTE_PENDING_CLEARS,
@@ -38,10 +40,11 @@ from homeassistant.auth.providers.homeassistant import InvalidAuth, async_get_pr
 from homeassistant.components.calendar import CalendarEntity, CalendarEvent
 from homeassistant.components.calendar.const import DATA_COMPONENT as CALENDAR_DATA
 from homeassistant.components.frontend.storage import async_user_store
+from homeassistant.components.http import HomeAssistantView
 from homeassistant.components.lock import DATA_COMPONENT as LOCK_DATA
 from homeassistant.components.lock import LockEntity
 from homeassistant.config_entries import ConfigEntryDisabler
-from homeassistant.core import Context, HomeAssistant, SupportsResponse
+from homeassistant.core import Context, HomeAssistant, SupportsResponse, callback
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import entity_registry as er
@@ -168,6 +171,7 @@ class HaCase(unittest.IsolatedAsyncioTestCase):
     """A real Home Assistant with the real frontend, calendar, auth and storage."""
 
     extra_config: dict = {}  # more integrations for the tests of one class
+    real_notifications = False  # True: Home Assistant's notifications are not caught
 
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -208,21 +212,22 @@ class HaCase(unittest.IsolatedAsyncioTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.notes = []
-        notifier = patch(
-            "homeassistant.components.persistent_notification.async_create",
-            lambda hass, message, title=None, notification_id=None: self.notes.append(
-                {"id": notification_id, "title": title, "message": message}
-            ),
-        )
-        notifier.start()
-        self.addCleanup(notifier.stop)
         self.dismissed = []
-        dismisser = patch(
-            "homeassistant.components.persistent_notification.async_dismiss",
-            lambda hass, notification_id: self.dismissed.append(notification_id),
-        )
-        dismisser.start()
-        self.addCleanup(dismisser.stop)
+        if not self.real_notifications:
+            notifier = patch(
+                "homeassistant.components.persistent_notification.async_create",
+                lambda hass, message, title=None, notification_id=None: self.notes.append(
+                    {"id": notification_id, "title": title, "message": message}
+                ),
+            )
+            notifier.start()
+            self.addCleanup(notifier.stop)
+            dismisser = patch(
+                "homeassistant.components.persistent_notification.async_dismiss",
+                lambda hass, notification_id: self.dismissed.append(notification_id),
+            )
+            dismisser.start()
+            self.addCleanup(dismisser.stop)
 
         self.owner = await self.hass.auth.async_create_user("Owner", group_ids=[GROUP_ID_ADMIN])
         self.assertTrue(self.owner.is_owner)
@@ -1202,8 +1207,8 @@ class EndToEndTests(HaCase):
         self.assertEqual(seen, {self.lamp_living, self.door})
 
         self.assertEqual(await self.rest_status(token, self.lamp_living), 200)
-        self.assertEqual(await self.rest_status(token, self.lamp_bedroom), 401)
-        self.assertEqual(await self.rest_status(token, "sensor.house_secret"), 401)
+        self.assertEqual(await self.rest_status(token, self.lamp_bedroom), 403)
+        self.assertEqual(await self.rest_status(token, "sensor.house_secret"), 403)
 
         reply = await self.ws_call(token, {"type": "config/auth/list"})
         self.assertFalse(reply["success"])
@@ -1227,7 +1232,7 @@ class EndToEndTests(HaCase):
         reply = await self.ws_call(token, {"type": "get_states"})
         seen = {state["entity_id"] for state in reply["result"]}
         self.assertEqual(seen, {self.lamp_living, door})
-        self.assertEqual(await self.rest_status(token, back.entity_id), 401)
+        self.assertEqual(await self.rest_status(token, back.entity_id), 403)
         direct = {"type": "call_service", "domain": "lock", "service": "unlock"}
         reply = await self.ws_call(token, {**direct, "target": {"entity_id": back.entity_id}})
         self.assertFalse(reply["success"])
@@ -2218,6 +2223,588 @@ class ScriptLockTests(HaCase):
             "x",
         )
         self.assertEqual(len(self.recorded), 1)
+
+
+class Client:
+    """One websocket connection of one user, like the one a browser keeps open."""
+
+    def __init__(self, ws):
+        self.ws = ws
+        self.last = 0
+        self.events = []
+
+    async def call(self, **message):
+        """Send a command and return its reply. Events that arrive meanwhile are kept."""
+        self.last += 1
+        await self.ws.send_json({"id": self.last, **message})
+        while True:
+            reply = await asyncio.wait_for(self.ws.receive_json(), 10)
+            if reply.get("type") == "result" and reply["id"] == self.last:
+                return reply
+            self.events.append(reply)
+
+    async def listen(self, seconds=0.4):
+        """Wait a moment and return the events that have arrived since the last look."""
+        try:
+            while True:
+                self.events.append(await asyncio.wait_for(self.ws.receive_json(), seconds))
+        except TimeoutError:
+            pass
+        events, self.events = self.events, []
+        return [event["event"] for event in events if event.get("type") == "event"]
+
+
+class ApiCase(HaCase):
+    """A guest, an ordinary user of the house and the owner talk to the real API."""
+
+    real_notifications = True
+
+    async def token_for(self, user):
+        refresh = await self.hass.auth.async_create_refresh_token(user, "http://127.0.0.1/")
+        return self.hass.auth.async_create_access_token(refresh)
+
+    @contextlib.asynccontextmanager
+    async def connect(self, user):
+        token = await self.token_for(user)
+        async with aiohttp.ClientSession() as session:
+            async with session.ws_connect(f"{BASE_URL}/api/websocket") as ws:
+                await ws.receive_json()
+                await ws.send_json({"type": "auth", "access_token": token})
+                self.assertEqual((await ws.receive_json())["type"], "auth_ok")
+                yield Client(ws)
+
+    async def ask(self, user, **message):
+        async with self.connect(user) as client:
+            return await client.call(**message)
+
+    async def http(self, user, method, path, **kwargs):
+        headers = {"Authorization": f"Bearer {await self.token_for(user)}"} if user else {}
+        async with aiohttp.ClientSession() as session:
+            async with session.request(
+                method, f"{BASE_URL}{path}", headers=headers, allow_redirects=False, **kwargs
+            ) as response:
+                return response.status, await response.text()
+
+    async def house(self):
+        """A house with a guest in it, the next booking in the calendar, and a housemate."""
+        from homeassistant.components import persistent_notification
+        from homeassistant.helpers import device_registry as dr
+        from homeassistant.helpers import floor_registry as fr
+        from homeassistant.helpers import label_registry as lr
+
+        await self.setup_entry()
+        registry = er.async_get(self.hass)
+        devices = dr.async_get(self.hass)
+        areas = ar.async_get(self.hass)
+        ground = fr.async_get(self.hass).async_create("Ground floor").floor_id
+        upstairs = fr.async_get(self.hass).async_create("Private floor").floor_id
+        areas.async_update(self.living, floor_id=ground)
+        areas.async_update(self.bedroom, floor_id=upstairs)
+        for_guests = lr.async_get(self.hass).async_create("For guests").label_id
+        private = lr.async_get(self.hass).async_create("Private things").label_id
+        self.living_device = devices.async_get_or_create(
+            config_entry_id=self.entry.entry_id,
+            identifiers={("test", "living")},
+            name="Living room lamp",
+        ).id
+        self.bedroom_device = devices.async_get_or_create(
+            config_entry_id=self.entry.entry_id,
+            identifiers={("test", "bedroom")},
+            name="Secret bedroom gadget",
+        ).id
+        registry.async_update_entity(
+            self.lamp_living, device_id=self.living_device, labels={for_guests}
+        )
+        registry.async_update_entity(
+            self.lamp_bedroom, device_id=self.bedroom_device, labels={private}
+        )
+        self.hass.states.async_set("sensor.house_secret", "swordfish")
+        persistent_notification.async_create(
+            self.hass, "The alarm code is swordfish", title="House", notification_id="house"
+        )
+        following = CalendarEvent(
+            start=date(2026, 12, 29),
+            end=date(2026, 12, 31),
+            summary="Reserved",
+            description=(
+                "Reservation URL: https://www.airbnb.com/hosting/reservations/details/HMNEXT99999\n"
+                "Phone Number (Last 4 Digits): 9876"
+            ),
+            uid="next@airbnb.com",
+        )
+        self.calendar.events = [booking(), following]
+        await self.sync(at(25, 10))
+        self.guest = next(u for u in await self.guests() if u.name.startswith("Airbnb"))
+        self.kid = await self.hass.auth.async_create_user("Kid", group_ids=[GROUP_ID_USER])
+        self.mine = {self.lamp_living, self.door}
+
+    # what would give the next guests away, and what belongs to the rest of the house
+    NEXT = ("HMNEXT99999", "hmnext99999", "Digits): 9876", "29/12", "next@airbnb.com")
+    HOUSE = (
+        "swordfish",
+        "bedroom_lamp",
+        "Secret bedroom gadget",
+        "Private floor",
+        "Private things",
+    )
+
+
+class GuardTests(ApiCase):
+    """A guest reaches their own entities and nothing else, whatever they ask for."""
+
+    extra_config = {
+        "search": {},
+        "script": {
+            "open_the_safe": {"sequence": [{"action": "test.record", "data": {"what": "safe"}}]}
+        },
+    }
+
+    READS = (
+        {"type": "get_states"},
+        {"type": "get_config"},
+        {"type": "get_services"},
+        {"type": "get_panels"},
+        {"type": "config/entity_registry/list"},
+        {"type": "config/entity_registry/list_for_display"},
+        {"type": "config/device_registry/list"},
+        {"type": "config/area_registry/list"},
+        {"type": "config/floor_registry/list"},
+        {"type": "config/label_registry/list"},
+        {"type": "persistent_notification/get"},
+        {"type": "config_entries/get"},
+        {"type": "lovelace/dashboards/list"},
+        {"type": "entity/source"},
+        {"type": "search/related", "item_type": "area", "item_id": "bedroom"},
+        {"type": "config/entity_registry/get", "entity_id": "light.bedroom_lamp"},
+        {"type": "config/entity_registry/get_entries", "entity_ids": ["light.bedroom_lamp"]},
+        {"type": "manifest/list"},
+        {"type": "frontend/get_system_data", "key": "home"},
+    )
+    PAGES = (
+        "/api/states",
+        "/api/config",
+        "/api/services",
+        "/api/components",
+        "/api/calendars",
+        f"/api/calendars/{CAL}?start=2026-12-01T00:00:00Z&end=2027-01-31T00:00:00Z",
+        "/api/config/config_entries/entry",
+        "/api/states/sensor.house_secret",
+    )
+    TEMPLATE = (
+        "{{ states('sensor.house_secret') }} {{ states | map(attribute='entity_id') | list }} "
+        "{{ state_attr('calendar.airbnb_test', 'friendly_name') }}"
+    )
+
+    async def everything(self, user):
+        """All that a user can get out of Home Assistant by asking, as one long text."""
+        found = []
+        async with self.connect(user) as client:
+            for message in self.READS:
+                found.append(json.dumps(await client.call(**message), default=str))
+            found.append(
+                json.dumps(await client.call(type="render_template", template=self.TEMPLATE))
+            )
+            found.append(json.dumps(await client.call(type="persistent_notification/subscribe")))
+            for event_type in sorted(guard.EVENT_RULES):
+                await client.call(type="subscribe_events", event_type=event_type)
+            # things happen in the house while the user listens
+            self.hass.states.async_set("sensor.house_secret", "swordfish again")
+            er.async_get(self.hass).async_update_entity(
+                self.lamp_bedroom, name="Bedroom lamp swordfish"
+            )
+            found.append(json.dumps(await client.listen(0.6), default=str))
+        for path in self.PAGES:
+            found.append(str(await self.http(user, "GET", path)))
+        return "\n".join(found)
+
+    async def test_nothing_about_the_next_guests_or_the_rest_of_the_house_reaches_a_guest(self):
+        await self.house()
+        seen = await self.everything(self.guest)
+        for marker in (*self.NEXT, *self.HOUSE, CAL):
+            self.assertNotIn(marker, seen, marker)
+        # the same questions from somebody who lives in the house are answered as always:
+        # this is what a guest could read before the guard, and what the test would catch
+        told = await self.everything(self.kid)
+        for marker in (*self.NEXT, *self.HOUSE, CAL):
+            self.assertIn(marker, told, marker)
+
+    async def test_every_command_and_address_a_guest_can_reach_was_looked_at(self):
+        from homeassistant.auth.permissions.events import SUBSCRIBE_ALLOWLIST
+
+        await self.house()
+        handlers = self.hass.data["websocket_api"]
+        open_to_guests = {
+            command
+            for command, (handler, _) in handlers.items()
+            if getattr(handler, guard._MARK, None) is None
+        }
+        self.assertLessEqual(open_to_guests, guard.PASS)
+        self.assertEqual(set(guard.EVENT_RULES), {str(event) for event in SUBSCRIBE_ALLOWLIST})
+        refused = sorted(set(handlers) - guard.PASS - set(guard.RULES))
+        self.assertGreater(len(refused), 40)
+        # the handler itself refuses, whatever the message looks like
+        for command in refused:
+            answers = []
+            connection = SimpleNamespace(
+                user=self.guest, send_error=lambda *args, answers=answers: answers.append(args[1])
+            )
+            handlers[command][0](self.hass, connection, {"id": 1, "type": command})
+            self.assertEqual(answers, ["unauthorized"], command)
+        # and so it is over the wire
+        async with self.connect(self.guest) as client:
+            for command in refused:
+                reply = await client.call(type=command)
+                self.assertFalse(reply["success"], command)
+                self.assertIn(reply["error"]["code"], ("unauthorized", "invalid_format"), command)
+        # HTTP: every address that is not on the short list answers a guest with 403
+        token = await self.token_for(self.guest)
+        headers = {"Authorization": f"Bearer {token}"}
+        checked = 0
+        async with aiohttp.ClientSession() as session:
+            for route in self.hass.http.app.router.routes():
+                if isinstance(route.resource, StaticResource):
+                    continue
+                self.assertIsNotNone(getattr(route.handler, guard._MARK, None), route)
+                path = route.resource.canonical
+                method = "GET" if route.method == "*" else route.method
+                if path in guard.HTTP_READ or path == guard.HTTP_CALL_SERVICE:
+                    continue
+                if method not in ("GET", "POST", "PUT", "DELETE"):
+                    continue
+                url = BASE_URL + re.sub(r"\{[^}]+\}", "0", path)
+                async with session.request(
+                    method, url, headers=headers, allow_redirects=False
+                ) as response:
+                    if response.status == 404:
+                        continue  # the made-up address did not fit the pattern
+                    self.assertEqual(response.status, 403, f"{method} {path}")
+                    checked += 1
+        self.assertGreater(checked, 40)
+        # pages that carry no user are none of the guard's business
+        self.assertEqual((await self.http(None, "GET", f"{INVITE_PATH}/no-such-link"))[0], 404)
+        self.assertIn((await self.http(None, "GET", "/"))[0], (200, 302))
+
+    async def test_a_guest_still_has_a_working_dashboard(self):
+        await self.house()
+        async with self.connect(self.guest) as client:
+            reply = await client.call(type="get_states")
+            self.assertEqual({s["entity_id"] for s in reply["result"]}, self.mine)
+            reply = await client.call(type="subscribe_entities")
+            self.assertTrue(reply["success"])
+            (first,) = await client.listen()
+            self.assertEqual(set(first["a"]), self.mine)
+            for message in (
+                {"type": "auth/current_user"},
+                {"type": "get_config"},
+                {"type": "frontend/get_user_data"},
+                {"type": "frontend/get_themes"},
+                {"type": "frontend/get_translations", "language": "en", "category": "state"},
+                {"type": "lovelace/resources"},
+                {"type": "repairs/list_issues"},
+                {"type": "frontend/get_system_data", "key": "core"},
+            ):
+                reply = await client.call(**message)
+                self.assertTrue(reply["success"], (message, reply))
+            # the registries: their own entities, with the device, area, floor and label
+            reply = await client.call(type="config/entity_registry/list")
+            self.assertEqual({e["entity_id"] for e in reply["result"]}, self.mine)
+            reply = await client.call(type="config/entity_registry/list_for_display")
+            self.assertEqual({e["ei"] for e in reply["result"]["entities"]}, self.mine)
+            reply = await client.call(type="config/device_registry/list")
+            self.assertEqual([d["id"] for d in reply["result"]], [self.living_device])
+            reply = await client.call(type="config/area_registry/list")
+            self.assertEqual([a["area_id"] for a in reply["result"]], [self.living])
+            reply = await client.call(type="config/floor_registry/list")
+            self.assertEqual([f["name"] for f in reply["result"]], ["Ground floor"])
+            reply = await client.call(type="config/label_registry/list")
+            self.assertEqual([label["name"] for label in reply["result"]], ["For guests"])
+            reply = await client.call(type="config/entity_registry/get", entity_id=self.lamp_living)
+            self.assertEqual(reply["result"]["entity_id"], self.lamp_living)
+            # the dashboards chosen for the stay, and no others
+            reply = await client.call(type="get_panels")
+            self.assertEqual(set(reply["result"]), {"lovelace", "calendar", "profile"})
+            reply = await client.call(type="lovelace/config")
+            self.assertNotEqual((reply.get("error") or {}).get("code"), "unauthorized")
+            reply = await client.call(type="lovelace/config", url_path="map")
+            self.assertEqual(reply["error"]["code"], "unauthorized")
+            # the services a guest can call are the ones listed, and they work
+            reply = await client.call(type="get_services")
+            self.assertLessEqual({"lock", "homeassistant"}, set(reply["result"]))
+            self.assertLessEqual(set(reply["result"]), {"lock", "light", "homeassistant"})
+            self.assertEqual(
+                set(reply["result"]["homeassistant"]), {"turn_on", "turn_off", "toggle"}
+            )
+            self.assertIn("unlock", reply["result"]["lock"])
+            reply = await client.call(
+                type="call_service",
+                domain="lock",
+                service="unlock",
+                target={"entity_id": self.door},
+            )
+            self.assertNotEqual((reply.get("error") or {}).get("code"), "unauthorized")
+            # notifications: none, and none later
+            reply = await client.call(type="persistent_notification/subscribe")
+            self.assertTrue(reply["success"])
+            self.assertEqual(await client.listen(), [{"type": "current", "notifications": {}}])
+            # changes: told about their own entities only
+            reply = await client.call(type="subscribe_events", event_type="entity_registry_updated")
+            self.assertTrue(reply["success"])
+            registry = er.async_get(self.hass)
+            registry.async_update_entity(self.lamp_bedroom, name="Not for guests")
+            registry.async_update_entity(self.lamp_living, name="Reading lamp")
+            events = await client.listen()
+            self.assertEqual([e["data"]["entity_id"] for e in events], [self.lamp_living])
+            reply = await client.call(type="subscribe_events", event_type="call_service")
+            self.assertEqual(reply["error"]["code"], "unauthorized")
+        self.assertEqual(
+            (await self.http(self.guest, "GET", f"/api/states/{self.lamp_living}"))[0], 200
+        )
+        self.assertEqual(
+            (await self.http(self.guest, "GET", f"/api/states/{self.lamp_bedroom}"))[0], 403
+        )
+        status, body = await self.http(self.guest, "GET", "/api/states")
+        self.assertEqual({s["entity_id"] for s in json.loads(body)}, self.mine)
+        self.assertEqual((await self.http(self.guest, "GET", "/api/calendars"))[1], "[]")
+
+    async def test_a_guest_cannot_run_scripts_or_any_service_home_assistant_does_not_check(self):
+        await self.house()
+        done = []
+
+        async def record(call):
+            done.append(call.data.get("what", "x"))
+
+        self.hass.services.async_register("test", "record", record)
+        tries = (
+            ("script", "open_the_safe", {}),
+            ("script", "turn_on", {"entity_id": "script.open_the_safe"}),
+            ("homeassistant", "turn_on", {"entity_id": "script.open_the_safe"}),
+            ("test", "record", {"what": "direct"}),
+            ("notify", "phone", {"message": "hello from a guest"}),
+            ("persistent_notification", "create", {"message": "hello"}),
+            (DOMAIN, "refresh", {}),
+            ("lock", "unlock", {"entity_id": self.lock}),
+        )
+        async with self.connect(self.guest) as client:
+            for domain, service, data in tries:
+                reply = await client.call(
+                    type="call_service", domain=domain, service=service, service_data=data
+                )
+                self.assertFalse(reply["success"], (domain, service))
+        for domain, service, data in tries:
+            status, _ = await self.http(
+                self.guest, "POST", f"/api/services/{domain}/{service}", json=data
+            )
+            self.assertIn(status, (401, 403), (domain, service))
+        await self.hass.async_block_till_done()
+        self.assertEqual((done, self.pushed[1:]), ([], []))
+        # somebody who lives in the house runs the script as before
+        reply = await self.ask(
+            self.kid, type="call_service", domain="script", service="open_the_safe"
+        )
+        self.assertTrue(reply["success"])
+        self.assertEqual(done, ["safe"])
+        # a script the owner puts in the stay's entities is the guest's to run
+        sub = self.booked()
+        self.hass.config_entries.async_update_subentry(
+            self.entry,
+            sub,
+            data={**sub.data, "extra_entities": [self.lock, "script.open_the_safe"]},
+        )
+        await self.sync()
+        async with self.connect(self.guest) as client:
+            reply = await client.call(type="get_services")
+            self.assertEqual(
+                set(reply["result"]["script"]), {"open_the_safe", "turn_on", "turn_off", "toggle"}
+            )
+            for service, data in (
+                ("open_the_safe", {}),
+                ("turn_on", {"entity_id": "script.open_the_safe"}),
+            ):
+                reply = await client.call(
+                    type="call_service", domain="script", service=service, service_data=data
+                )
+                self.assertTrue(reply["success"], reply)
+        await self.hass.async_block_till_done()
+        self.assertEqual(done, ["safe", "safe", "safe"])
+
+    async def test_the_owner_and_the_people_of_the_house_get_what_they_always_got(self):
+        await self.house()
+
+        async def answers(user):
+            replies = []
+            async with self.connect(user) as client:
+                for message in (
+                    *self.READS,
+                    {"type": "lovelace/config"},
+                    {"type": "persistent_notification/subscribe"},
+                    {"type": "render_template", "template": self.TEMPLATE},
+                ):
+                    reply = await client.call(**message)
+                    reply.pop("id")
+                    replies.append(reply)
+                replies.append(await client.listen())
+            for path in self.PAGES:
+                replies.append(await self.http(user, "GET", path))
+            return [json.dumps(reply, default=str, sort_keys=True) for reply in replies]
+
+        await self.settle()
+        guarded = {user.name: await answers(user) for user in (self.owner, self.kid)}
+        self.assertIn("HMNEXT99999", "".join(guarded["Owner"]))
+        guard.async_uninstall(self.hass)
+        plain = {user.name: await answers(user) for user in (self.owner, self.kid)}
+        guard.async_install(self.hass)
+        for name, replies in guarded.items():
+            self.assertEqual(len(replies), len(plain[name]))
+            for number, (with_guard, without) in enumerate(zip(replies, plain[name], strict=True)):
+                self.assertEqual(with_guard, without, f"{name}, answer {number}")
+
+    async def test_an_attached_user_is_guarded_while_attached_and_not_before_or_after(self):
+        from homeassistant.components import persistent_notification
+
+        await self.house()
+        anna = await self.hass.auth.async_create_user("Anna", group_ids=[GROUP_ID_USER])
+        later = self.booked("next@airbnb.com")
+        self.hass.config_entries.async_update_subentry(
+            self.entry, later, data={**later.data, "guests": 0, "extra_user_ids": [anna.id]}
+        )
+        await self.sync()
+        async with self.connect(anna) as client:  # a browser left open on a tablet
+            reply = await client.call(type="config/entity_registry/list")
+            self.assertGreater(len(reply["result"]), 3)
+            self.assertTrue(
+                (await client.call(type="persistent_notification/subscribe"))["success"]
+            )
+            self.assertIn("house", (await client.listen())[0]["notifications"])
+            reply = await client.call(
+                type="render_template", template="{{ states('sensor.house_secret') }}"
+            )
+            self.assertTrue(reply["success"])
+            self.assertEqual((await client.listen())[0]["result"], "swordfish")
+
+            await self.sync(at(29, 16))  # Anna's stay begins
+            self.assertTrue(guard.is_guest(anna))
+            await client.listen()  # what was sent while the first stay was being closed
+            persistent_notification.async_create(
+                self.hass, "New alarm code rosebud", notification_id="n2"
+            )
+            self.hass.states.async_set("sensor.house_secret", "rosebud")
+            await self.hass.async_block_till_done()
+            self.assertEqual(await client.listen(), [])  # the old requests have gone silent
+            reply = await client.call(
+                type="render_template", template="{{ states('sensor.house_secret') }}"
+            )
+            self.assertEqual(reply["error"]["code"], "unauthorized")
+            reply = await client.call(type="config/entity_registry/list")
+            self.assertEqual({e["entity_id"] for e in reply["result"]}, self.mine)
+            self.assertEqual((await self.http(anna, "GET", "/api/config"))[0], 403)
+
+            await self.sync(at(31, 12))  # and ends
+            self.assertFalse(guard.is_guest(anna))
+            await client.listen()
+            reply = await client.call(
+                type="render_template", template="{{ states('sensor.house_secret') }}"
+            )
+            self.assertTrue(reply["success"])
+            results = [event["result"] for event in await client.listen() if "result" in event]
+            self.assertIn("rosebud", results)
+            reply = await client.call(type="config/entity_registry/list")
+            self.assertGreater(len(reply["result"]), 3)
+            self.assertEqual((await self.http(anna, "GET", "/api/config"))[0], 200)
+
+    async def test_the_guard_wraps_once_follows_new_commands_and_leaves_no_trace_when_unloaded(
+        self,
+    ):
+        from homeassistant.components import websocket_api
+
+        before_ws = dict(self.hass.data["websocket_api"])
+        routes = [
+            route
+            for route in self.hass.http.app.router.routes()
+            if not isinstance(route.resource, StaticResource)
+        ]
+        before_http = {route: route.handler for route in routes}
+        await self.house()
+        handlers = self.hass.data["websocket_api"]
+        self.assertIsNot(handlers["render_template"][0], before_ws["render_template"][0])
+        self.assertIs(handlers["render_template"][1], before_ws["render_template"][1])  # the schema
+        guard.async_install(self.hass)
+        guard.async_refresh(self.hass)
+        for command, (handler, _) in handlers.items():
+            original = getattr(handler, guard._MARK, None)
+            if original is not None:
+                self.assertIsNone(getattr(original, guard._MARK, None), command)  # wrapped once
+
+        # a command and a page that an integration adds later are guarded too
+        @websocket_api.websocket_command({"type": "late/secret"})
+        @callback
+        def late(hass, connection, msg):
+            connection.send_result(msg["id"], "swordfish")
+
+        websocket_api.async_register_command(self.hass, late)
+
+        class LateView(HomeAssistantView):
+            url = "/api/late_secret"
+            name = "api:late_secret"
+
+            async def get(self, request):
+                return self.json("swordfish")
+
+        self.hass.http.register_view(LateView())
+        self.hass.bus.async_fire("component_loaded", {"component": "late"})
+        await self.hass.async_block_till_done()
+        self.assertEqual((await self.ask(self.kid, type="late/secret"))["result"], "swordfish")
+        self.assertEqual(
+            (await self.ask(self.guest, type="late/secret"))["error"]["code"], "unauthorized"
+        )
+        self.assertEqual((await self.http(self.kid, "GET", "/api/late_secret"))[0], 200)
+        self.assertEqual((await self.http(self.guest, "GET", "/api/late_secret"))[0], 403)
+
+        await self.hass.config_entries.async_unload(self.entry.entry_id)
+        await self.hass.async_block_till_done()
+        self.assertNotIn(guard.DATA, self.hass.data)
+        for command, entry in before_ws.items():
+            self.assertIs(handlers[command][0], entry[0], command)
+            self.assertIs(handlers[command][1], entry[1], command)
+        self.assertIs(handlers["late/secret"][0], late)
+        for route, handler in before_http.items():
+            self.assertIs(route.handler, handler, route)
+
+
+class GuardHistoryTests(ApiCase):
+    """The history and the logbook, with the real recorder: a guest's own entities only."""
+
+    extra_config = {"recorder": {}, "history": {}, "logbook": {}}
+
+    async def test_history_and_logbook_are_for_the_guests_own_entities_only(self):
+        from homeassistant.components.recorder import get_instance
+
+        await self.house()
+        for value in ("on", "off"):
+            self.hass.states.async_set(self.lamp_living, value)
+            self.hass.states.async_set(self.lamp_bedroom, value)
+        await self.hass.async_block_till_done()
+        await get_instance(self.hass).async_block_till_done()
+        period = {"start_time": "2000-01-01T00:00:00Z"}
+        mine = {**period, "entity_ids": [self.lamp_living]}
+        theirs = {**period, "entity_ids": [self.lamp_living, self.lamp_bedroom]}
+        async with self.connect(self.guest) as client:
+            reply = await client.call(type="history/history_during_period", **mine)
+            self.assertIn(self.lamp_living, reply["result"])
+            reply = await client.call(type="logbook/get_events", **mine)
+            self.assertTrue(reply["success"])
+            for kind in ("history/history_during_period", "logbook/get_events"):
+                reply = await client.call(type=kind, **theirs)
+                self.assertEqual(reply["error"]["code"], "unauthorized", kind)
+            reply = await client.call(type="logbook/get_events", **period)  # the whole house
+            self.assertEqual(reply["error"]["code"], "unauthorized")
+            reply = await client.call(type="recorder/list_statistic_ids")
+            self.assertEqual(reply["error"]["code"], "unauthorized")
+        self.assertEqual((await self.http(self.guest, "GET", "/api/logbook"))[0], 403)
+        self.assertEqual((await self.http(self.guest, "GET", "/api/history/period"))[0], 403)
+        # the logbook of the whole house is what Home Assistant gives any other user
+        reply = await self.ask(self.kid, type="logbook/get_events", **period)
+        self.assertTrue(reply["success"])
+        self.assertIn(self.lamp_bedroom, json.dumps(reply["result"]))
 
 
 if __name__ == "__main__":

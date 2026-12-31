@@ -10,6 +10,7 @@ from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.typing import ConfigType
 
+from . import guard
 from .const import DOMAIN, SERVICE_REFRESH
 from .invite import InviteView
 from .manager import GuestManager
@@ -24,6 +25,9 @@ type AirbnbGuestsConfigEntry = ConfigEntry[GuestManager]
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Register the services and the guests' invitation page once for the whole integration."""
     hass.http.register_view(InviteView())
+    # In place from here on, also if the entry itself fails to set up: guests must never
+    # be left with logins and without the guard.
+    guard.async_install(hass)
 
     async def _refresh(_call: ServiceCall) -> None:
         for entry in hass.config_entries.async_loaded_entries(DOMAIN):
@@ -35,6 +39,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: AirbnbGuestsConfigEntry) -> bool:
+    guard.async_install(hass)
     manager = GuestManager(hass, entry)
     await manager.async_load()
     entry.runtime_data = manager
@@ -57,6 +62,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: AirbnbGuestsConfigEntry
         await manager.async_stop()
         if entry.disabled_by is not None:
             await manager.async_remove_access()
+        guard.async_uninstall(hass)
     return unloaded
 
 
