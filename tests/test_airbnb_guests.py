@@ -1,10 +1,14 @@
 """Run against real Home Assistant in local Docker; no hardware or real guests are touched."""
 
+import asyncio
+import copy
+import json
+import logging
 import re
 import sys
 import tempfile
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -16,7 +20,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from custom_components.airbnb_guests import access, locks, mail
 from custom_components.airbnb_guests.const import DOMAIN, INVITE_PATH
-from custom_components.airbnb_guests.manager import GuestManager
+from custom_components.airbnb_guests.manager import (
+    NOTE_PENDING_CLEARS,
+    GuestManager,
+    repair_double_attached,
+    retry_delay,
+)
 from custom_components.airbnb_guests.models import (
     activation_window,
     parse_event,
@@ -24,24 +33,32 @@ from custom_components.airbnb_guests.models import (
 )
 from homeassistant import bootstrap, loader
 from homeassistant.auth.auth_store import AuthStore
-from homeassistant.auth.const import GROUP_ID_ADMIN, GROUP_ID_USER
+from homeassistant.auth.const import GROUP_ID_ADMIN, GROUP_ID_READ_ONLY, GROUP_ID_USER
 from homeassistant.auth.providers.homeassistant import InvalidAuth, async_get_provider
 from homeassistant.components.calendar import CalendarEntity, CalendarEvent
 from homeassistant.components.calendar.const import DATA_COMPONENT as CALENDAR_DATA
 from homeassistant.components.frontend.storage import async_user_store
 from homeassistant.components.lock import DATA_COMPONENT as LOCK_DATA
 from homeassistant.components.lock import LockEntity
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.config_entries import ConfigEntryDisabler
+from homeassistant.core import Context, HomeAssistant, SupportsResponse
+from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.storage import Store
 
 TZ = ZoneInfo("Europe/Copenhagen")
+UTC = ZoneInfo("UTC")
+STRINGS = Path(__file__).resolve().parents[1] / "custom_components" / "airbnb_guests"
 CAL = "calendar.airbnb_test"
 DESCRIPTION = (
     "Reservation URL: https://www.airbnb.com/hosting/reservations/details/HMABC12345\n"
     "Phone Number (Last 4 Digits): 4321"
 )
+
+
+async def _no_catalogue(manager) -> None:
+    """Stands in for Home Assistant's own download of its integration catalogue."""
 
 
 def at(day: int, hour: int = 0, minute: int = 0, month: int = 12) -> datetime:
@@ -66,12 +83,14 @@ class FakeCalendar(CalendarEntity):
         self.entity_id = CAL
         self.events = []
         self.broken = False
+        self.reads = 0
 
     @property
     def event(self):
         return None
 
     async def async_get_events(self, hass, start_date, end_date):
+        self.reads += 1
         if self.broken:
             raise HomeAssistantError("feed down")
         return list(self.events)
@@ -148,6 +167,8 @@ class ParsingTests(unittest.TestCase):
 class HaCase(unittest.IsolatedAsyncioTestCase):
     """A real Home Assistant with the real frontend, calendar, auth and storage."""
 
+    extra_config: dict = {}  # more integrations for the tests of one class
+
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.hass = HomeAssistant(self.temp.name)
@@ -167,7 +188,17 @@ class HaCase(unittest.IsolatedAsyncioTestCase):
             "calendar": {},
             "frontend": {},
             "http": {"server_port": 18123},
+            **self.extra_config,
         }
+        # Home Assistant fetches its catalogue of integrations from the internet at start-up
+        # and waits for the answer. The tests must not depend on the network, so that one
+        # start-up job is skipped; nothing in these tests uses the catalogue.
+        offline = patch(
+            "homeassistant.components.marketplace.base.MarketplaceManager.startup_tasks",
+            _no_catalogue,
+        )
+        offline.start()
+        self.addCleanup(offline.stop)
         self.assertIsNotNone(await bootstrap.async_from_config_dict(config, self.hass))
         await self.hass.async_start()
         await self.hass.async_block_till_done()
@@ -185,6 +216,13 @@ class HaCase(unittest.IsolatedAsyncioTestCase):
         )
         notifier.start()
         self.addCleanup(notifier.stop)
+        self.dismissed = []
+        dismisser = patch(
+            "homeassistant.components.persistent_notification.async_dismiss",
+            lambda hass, notification_id: self.dismissed.append(notification_id),
+        )
+        dismisser.start()
+        self.addCleanup(dismisser.stop)
 
         self.owner = await self.hass.auth.async_create_user("Owner", group_ids=[GROUP_ID_ADMIN])
         self.assertTrue(self.owner.is_owner)
@@ -288,6 +326,38 @@ class HaCase(unittest.IsolatedAsyncioTestCase):
         match = re.search(r"Door code: `(\d+)`", self.pushed[-1])
         return match.group(1) if match else None
 
+    def record_saves(self):
+        """Every state the integration writes to disk from now on, oldest first."""
+        saved = []
+        original = Store.async_save
+
+        async def keep(store, data):
+            if store.key == DOMAIN:
+                saved.append(copy.deepcopy(data))
+            await original(store, data)
+
+        patcher = patch.object(Store, "async_save", keep)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return saved
+
+    def booked(self, uid="abc@airbnb.com"):
+        return next((s for s in self.manager.stays().values() if s.unique_id == uid), None)
+
+    def note(self, notification_id):
+        """The latest Home Assistant notification with this id, if any."""
+        return next((n for n in reversed(self.notes) if n["id"] == notification_id), None)
+
+    async def settle(self):
+        """Let the short timers of earlier work run out, so that later counts are exact."""
+        await asyncio.sleep(1.3)
+        await self.hass.async_block_till_done()
+
+    async def reload(self):
+        await self.hass.config_entries.async_reload(self.entry.entry_id)
+        await self.hass.async_block_till_done()
+        self.manager = self.entry.runtime_data
+
     @property
     def door(self):
         """The guest door that stands in for the lock: the only lock entity a guest gets."""
@@ -364,20 +434,45 @@ class StayLifecycleTests(HaCase):
         await self.sync()
         self.assertEqual(len(await self.guests()), 1)
 
-    async def test_cancelled_booking_goes_after_three_polls_but_an_empty_feed_never_ends_a_visit(
-        self,
-    ):
+    async def test_cancelled_booking_goes_only_after_three_reads_and_a_whole_day(self):
         await self.setup_entry()
         self.calendar.events = [booking()]
-        await self.sync(at(23, 12))
-        self.calendar.events = [booking(uid="other@airbnb.com", start=(10, 1), end=(12, 1))]
-        await self.sync()
-        await self.sync()
-        self.assertTrue(any(s.unique_id == "abc@airbnb.com" for s in self.manager.stays().values()))
-        await self.sync()
-        self.assertFalse(
-            any(s.unique_id == "abc@airbnb.com" for s in self.manager.stays().values())
+        await self.sync(at(20, 12))
+        sub = self.booked()
+        self.hass.config_entries.async_update_subentry(
+            self.entry, sub, data={**sub.data, "guests": 2}
         )
+        other = booking(uid="other@airbnb.com", start=(10, 1), end=(12, 1))
+        self.calendar.events = [other]
+        # many passes within seconds are one read: nothing is counted three times
+        for _ in range(6):
+            await self.sync()
+        self.assertEqual(self.manager.info(sub.subentry_id)["missing"], 1)
+        # three more reads a quarter of an hour apart, but not gone for a day yet
+        for minutes in (15, 30, 45):
+            await self.sync(at(20, 12, minutes))
+        self.assertEqual(self.manager.info(sub.subentry_id)["missing"], 4)
+        self.assertIsNotNone(self.booked())
+        await self.sync(at(21, 11, 59))
+        self.assertEqual(self.booked().data["guests"], 2)  # the owner's edit is still there
+        await self.sync(at(21, 12, 1))
+        self.assertIsNone(self.booked())
+
+    async def test_one_faulty_calendar_read_never_removes_a_stay(self):
+        await self.setup_entry()
+        self.calendar.events = [booking()]
+        await self.sync(at(20, 12))
+        other = booking(uid="other@airbnb.com", start=(10, 1), end=(12, 1))
+        self.calendar.events = [other]  # one bad fetch, served for most of a day
+        for hours in range(23):
+            await self.sync(at(20, 12) + timedelta(hours=hours))
+        self.assertIsNotNone(self.booked())
+        self.calendar.events = [booking(), other]  # the next fetch is right again
+        await self.sync(at(21, 11, 30))
+        info = self.manager.info(self.booked().subentry_id)
+        self.assertEqual((info["missing"], info["missing_since"]), (0, None))
+        await self.sync(at(22, 13))
+        self.assertIsNotNone(self.booked())
 
     async def test_blank_feed_or_failed_read_keeps_active_guests(self):
         await self.setup_entry()
@@ -576,16 +671,21 @@ class DoorCodeTests(HaCase):
         self.calendar.events = [booking()]
         await self.sync(at(25, 10))
         self.assertEqual(self.zwave_calls, [])
-        self.assertEqual(self.manager.info(self.stay().subentry_id)["locks"], {})
+        # tried but not confirmed: on record so that it gets wiped, not counted as written
+        sid = self.stay().subentry_id
+        self.assertEqual(self.manager.info(sid)["locks"], {self.lock: None})
+        self.assertEqual(self.manager.summary(sid)["locks"], [])
         fail["set"] = False
-        await self.sync()
+        await self.sync()  # the lock is being rested: not tried again within the minute
+        self.assertEqual(self.zwave_calls, [])
+        await self.sync(at(25, 10, 1))
         self.assertEqual(self.zwave_calls[-1][0], "set")
         # the lock is asleep when the stay ends: the stay is gone but the wipe is queued
         await self.sync(at(28, 12))
         self.assertEqual(self.manager.stays(), {})
         self.assertEqual(self.manager.data["pending_clears"], [{"lock": self.lock, "slot": 10}])
         fail["clear"] = False
-        await self.sync()
+        await self.sync(at(28, 12, 1))
         self.assertEqual(self.zwave_calls[-1], ("clear", {"entity_id": self.lock, "code_slot": 10}))
         self.assertEqual(self.manager.data["pending_clears"], [])
 
@@ -599,6 +699,61 @@ class DoorCodeTests(HaCase):
         sets = [data for kind, data in self.zwave_calls if kind == "set"]
         self.assertEqual({d["code_slot"] for d in sets}, {10, 11})
         self.assertEqual(len({d["usercode"] for d in sets}), 2)
+
+    async def test_a_matter_lock_gets_its_code_through_the_response_only_service(self):
+        matter = (
+            er.async_get(self.hass)
+            .async_get_or_create("lock", "matter", "m1", suggested_object_id="matter_door")
+            .entity_id
+        )
+        calls = []
+
+        def stand_in(name, answer=None):
+            async def handler(call):
+                calls.append((name, dict(call.data)))
+                return answer
+
+            return handler
+
+        # as in homeassistant/components/matter/services.py: only set_lock_credential must
+        # be called for its response, and it refuses any call that does not ask for one
+        register = self.hass.services.async_register
+        register("matter", "set_lock_user", stand_in("set_lock_user"))
+        register(
+            "matter",
+            "set_lock_credential",
+            stand_in("set_lock_credential", {matter: {"credential_index": 10, "user_index": 10}}),
+            supports_response=SupportsResponse.ONLY,
+        )
+        register("matter", "clear_lock_credential", stand_in("clear_lock_credential"))
+        register("matter", "clear_lock_user", stand_in("clear_lock_user"))
+        await self.setup_entry(locks=[matter])
+        self.calendar.events = [booking()]
+        await self.sync(at(25, 10))
+        name, data = calls[-1]
+        self.assertEqual(name, "set_lock_credential")
+        self.assertEqual(
+            data,
+            {
+                "entity_id": matter,
+                "credential_type": "pin",
+                "credential_data": self.pin(),
+                "credential_index": 10,
+                "user_index": 10,
+            },
+        )
+        self.assertEqual(calls[0][0], "set_lock_user")
+        self.assertEqual(calls[0][1]["user_index"], 10)
+        self.assertEqual(self.manager.summary(self.stay().subentry_id)["locks"], [matter])
+        await self.sync(at(28, 12))
+        self.assertEqual(
+            [name for name, _ in calls[-2:]], ["clear_lock_credential", "clear_lock_user"]
+        )
+        self.assertEqual(
+            calls[-2][1],
+            {"entity_id": matter, "credential_type": "pin", "credential_index": 10},
+        )
+        self.assertEqual(self.manager.data["pending_clears"], [])
 
     async def test_any_other_lock_is_driven_by_the_two_scripts(self):
         other = (
@@ -662,6 +817,21 @@ class CredentialTests(HaCase):
             await provider.async_validate_login(first["username"], first["password"])
         self.assertEqual(self.zwave_calls[-1][1]["usercode"], self.pin())
 
+    async def test_reset_gives_a_random_code_also_when_codes_come_from_the_phone_number(self):
+        await self.setup_entry(pin_mode="phone_last4", locks=[self.lock])
+        self.calendar.events = [booking()]
+        await self.sync(at(25, 10))
+        self.assertEqual(self.pin(), "4321")
+        await self.manager.async_reset_credentials(self.stay().subentry_id)
+        fresh = self.pin()
+        self.assertNotEqual(fresh, "4321")
+        self.assertRegex(fresh, r"^\d{6}$")
+        self.assertEqual(self.zwave_calls[-1][1]["usercode"], fresh)
+        await self.sync(at(25, 11))
+        await self.reload()
+        await self.sync(at(25, 12))
+        self.assertEqual(self.zwave_calls[-1][1]["usercode"], fresh)  # it stays the new one
+
     async def test_status_sensor_never_exposes_secrets(self):
         await self.setup_entry()
         self.calendar.events = [booking()]
@@ -672,6 +842,11 @@ class CredentialTests(HaCase):
         )
         state = self.hass.states.get(sensor)
         self.assertEqual(state.state, "active")
+        # login names and the group name can hold a guest's name: never kept in the history
+        self.assertLessEqual(
+            {"group", "guest_logins", "invited_logins"},
+            set(state.state_info["unrecorded_attributes"]),
+        )
         creds = self.credentials()
         self.assertNotIn(creds["password"], str(state.attributes))
         self.assertIn(creds["username"], state.attributes["guest_logins"])
@@ -721,6 +896,87 @@ class FlowTests(HaCase):
         self.assertFalse(entry.options["local_only"])
         self.assertEqual(entry.options["ignore_titles"], "")  # cleared field stays cleared
         self.assertEqual(entry.options["area_ids"], [self.living])  # other pages untouched
+
+    async def options_page(self, page, form):
+        flow = await self.hass.config_entries.options.async_init(self.entry.entry_id)
+        flow = await self.hass.config_entries.options.async_configure(
+            flow["flow_id"], {"next_step_id": page}
+        )
+        return await self.hass.config_entries.options.async_configure(flow["flow_id"], form)
+
+    async def test_lock_page_checks_the_new_values_when_the_scripts_are_cleared(self):
+        entry = await self.setup_entry(
+            set_script="script.guest_set", clear_script="script.guest_clear"
+        )
+        other = (
+            er.async_get(self.hass)
+            .async_get_or_create("lock", "yale", "back", suggested_object_id="back_door")
+            .entity_id
+        )
+        form = {
+            "locks": [other],
+            "slot_first": 5,
+            "slot_count": 4,
+            "pin_mode": "random",
+            "pin_length": 6,
+        }
+        # both scripts cleared in the same step: this lock has no way to get a code any more
+        result = await self.options_page("locks", form)
+        self.assertEqual(result["errors"], {"base": "unsupported_lock"})
+        self.assertEqual(entry.options["set_script"], "script.guest_set")
+        result = await self.options_page("locks", {**form, "set_script": "script.guest_set"})
+        self.assertEqual(result["errors"], {"base": "unsupported_lock"})  # one script is not enough
+        result = await self.options_page(
+            "locks",
+            {**form, "set_script": "script.guest_set", "clear_script": "script.guest_clear"},
+        )
+        self.assertEqual(result["type"], "create_entry")
+        self.assertEqual(entry.options["locks"], [other])
+
+    async def test_logins_and_codes_never_go_to_a_notify_target_that_others_can_read(self):
+        entry = await self.setup_entry(locks=[self.lock])
+        everyone = []
+
+        async def broadcast(call):
+            everyone.append(call.data["message"])
+
+        self.hass.services.async_register("notify", "notify", broadcast)
+        for target, error in (
+            ("notify.notify", "notify_shared"),
+            ("notify.persistent_notification", "notify_shared"),
+            ("persistent_notification.create", "notify_shared"),
+            ("notify.nobody_at_all", "notify_unknown"),
+            ("light.turn_on", "notify_unknown"),
+        ):
+            result = await self.options_page("notifications", {"notify": target, "send_mail": True})
+            self.assertEqual(result["errors"], {"notify": error}, target)
+        self.assertEqual(entry.options["notify"], "notify.phone")
+        result = await self.options_page(
+            "notifications", {"notify": " notify.phone ", "send_mail": True}
+        )
+        self.assertEqual(result["type"], "create_entry")
+        self.assertEqual(entry.options["notify"], "notify.phone")
+        # a target stored by an older version is not used either, and the owner is told why
+        self.hass.config_entries.async_update_entry(
+            entry, options={**entry.options, "notify": "notify.notify"}
+        )
+        await self.hass.async_block_till_done()
+        self.calendar.events = [booking()]
+        await self.sync(at(25, 10))
+        self.assertEqual(everyone, [])
+        self.assertEqual(self.pushed, [])
+        self.assertIn("notify.notify can reach other people", self.notes[-1]["message"])
+        # the owner picks his own phone: new logins and the code are sent there by themselves
+        self.hass.config_entries.async_update_entry(
+            entry, options={**entry.options, "notify": "notify.phone"}
+        )
+        await self.hass.async_block_till_done()
+        await self.sync(at(25, 10, 5))
+        creds = self.credentials()
+        await async_get_provider(self.hass).async_validate_login(
+            creds["username"], creds["password"]
+        )
+        self.assertEqual(self.pin(), self.zwave_calls[-1][1]["usercode"])
 
     async def test_lock_page_rejects_unsupported_locks_without_scripts(self):
         entry = await self.setup_entry()
@@ -1195,8 +1451,12 @@ class InviteTests(HaCase):
             self.assertEqual((await self.call("GET", self.link("guess")))[0], 404)
         status, _ = await self.call("GET", self.link("guess"))
         self.assertEqual(status, 429)
-        status, _ = await self.call("GET", self.link(info["invite_token"]))
-        self.assertEqual(status, 429)
+        # the real guest behind the same address (a shared proxy) is not shut out
+        status, page = await self.call("GET", self.link(info["invite_token"]))
+        self.assertEqual(status, 200)
+        self.assertIn("<form", page)
+        self.assertEqual((await self.register(info, "mum"))[0], 200)
+        self.assertEqual((await self.call("GET", self.link("guess")))[0], 429)
 
     async def test_everything_disappears_when_the_stay_ends(self):
         sub, info = await self.open_stay()
@@ -1225,6 +1485,42 @@ class InviteTests(HaCase):
         await self.sync()
         self.assertEqual([g.id for g in mum.groups], [info["group_id"]])
         self.assertFalse(mum.permissions.check_entity(self.lamp_bedroom, "control"))
+
+    async def test_the_link_is_the_encrypted_address_and_the_owner_is_warned_when_it_is_not(self):
+        sub, info = await self.open_stay()
+        self.assertIn(f"http://ha.test:8123{INVITE_PATH}/", self.pushed[-1])
+        self.assertIn("not encrypted", self.pushed[-1])
+        self.hass.config.external_url = "https://house.example.test"
+        await self.manager.async_reset_credentials(sub.subentry_id)
+        self.assertIn(f"https://house.example.test{INVITE_PATH}/", self.pushed[-1])
+        self.assertNotIn("not encrypted", self.pushed[-1])
+        self.assertNotIn("http://ha.test", self.pushed[-1])
+
+    async def test_names_and_addresses_stay_out_of_the_log(self):
+        await self.setup_entry(locks=[self.lock])
+
+        async def no_answer(call):
+            raise HomeAssistantError("lock asleep")
+
+        self.hass.services.async_register("zwave_js", "set_lock_usercode", no_answer)
+        self.smtp.fail = True
+        self.calendar.events = [booking(summary="Jane Example")]
+        await self.sync(at(23, 12))
+        sub = self.stay()
+        self.assertIn("Jane Example", sub.title)
+        self.hass.config_entries.async_update_subentry(
+            self.entry, sub, data={**sub.data, "guest_email": "jane@example.test"}
+        )
+        await self.hass.async_block_till_done()
+        with self.assertLogs("custom_components.airbnb_guests", logging.INFO) as logs:
+            await self.sync(at(25, 10))
+            await self.sync(at(25, 10, 5))
+        text = "\n".join(logs.output)
+        self.assertIn("not mailed", text)
+        self.assertIn("not written to", text)
+        (guest,) = await self.guests()
+        for private in ("Jane", "jane", "example.test", guest.name):
+            self.assertNotIn(private, text)
 
     async def test_only_the_host_gets_the_link_and_the_password(self):
         sub, info = await self.open_stay()
@@ -1366,6 +1662,562 @@ class PersistenceTests(HaCase):
         self.assertTrue(guest.permissions.check_entity(self.lamp_living, "control"))
         self.assertFalse(guest.permissions.check_entity(self.lamp_bedroom, "read"))
         self.assertFalse(guest.is_admin)
+
+
+class TextTests(unittest.TestCase):
+    """The texts the owner reads in the forms."""
+
+    def load(self, name):
+        return json.loads((STRINGS / name).read_text(encoding="utf-8"))
+
+    def keys(self, value, prefix=""):
+        if not isinstance(value, dict):
+            return {prefix}
+        return set().union(*(self.keys(v, f"{prefix}/{k}") for k, v in value.items()))
+
+    def test_both_translations_have_every_text_and_the_danish_buttons_are_danish(self):
+        strings, english, danish = (
+            self.load("strings.json"),
+            self.load("translations/en.json"),
+            self.load("translations/da.json"),
+        )
+        self.assertEqual(strings, english)
+        self.assertEqual(self.keys(strings), self.keys(danish))
+        for key in ("reset_credentials", "send_invite"):
+            self.assertNotEqual(
+                danish["entity"]["button"][key]["name"], english["entity"]["button"][key]["name"]
+            )
+
+    def test_pauses_between_retries_grow_and_stop_at_an_hour(self):
+        self.assertEqual(
+            [retry_delay(n) for n in (1, 2, 3, 4, 7, 30)], [60, 120, 240, 480, 3600, 3600]
+        )
+
+    def test_a_user_stored_in_two_stays_by_an_older_version_stays_in_one(self):
+        stays = {
+            "a": {"attached": {"u1": {"group_ids": ["system-read-only"]}}},
+            "b": {"attached": {"u1": {"group_ids": [f"{DOMAIN}_a"]}, "u2": {"group_ids": []}}},
+        }
+        repair_double_attached(stays)
+        self.assertEqual(stays["a"]["attached"], {"u1": {"group_ids": ["system-read-only"]}})
+        self.assertEqual(stays["b"]["attached"], {"u2": {"group_ids": []}})
+
+
+class EngineTests(HaCase):
+    """What happens when a lock, the calendar, a message or Home Assistant itself fails."""
+
+    async def test_a_login_and_a_code_are_on_disk_before_the_next_step(self):
+        await self.setup_entry(locks=[self.lock])
+        saved = self.record_saves()
+        seen = {}
+
+        async def set_code(call):
+            seen["disk"] = copy.deepcopy(saved[-1])  # what a restart right now would find
+            self.zwave_calls.append(("set", dict(call.data)))
+
+        self.hass.services.async_register("zwave_js", "set_lock_usercode", set_code)
+        self.calendar.events = [booking()]
+        await self.sync(at(25, 10))
+        (guest,) = await self.guests()
+        (info,) = seen["disk"]["stays"].values()
+        self.assertEqual([rec["user_id"] for rec in info["created"]], [guest.id])
+        self.assertEqual(info["slot"], 10)
+        self.assertEqual(info["locks"], {self.lock: None})  # on record before the write
+
+    async def test_a_reload_waits_for_work_in_progress(self):
+        await self.setup_entry(locks=[self.lock])
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_set(call):
+            started.set()
+            await release.wait()
+            self.zwave_calls.append(("set", dict(call.data)))
+
+        self.hass.services.async_register("zwave_js", "set_lock_usercode", slow_set)
+        self.calendar.events = [booking()]
+        self.clock["now"] = at(25, 10).astimezone(UTC)
+        work = asyncio.create_task(self.manager.async_reconcile())
+        await started.wait()
+        reload = asyncio.create_task(self.hass.config_entries.async_reload(self.entry.entry_id))
+        await asyncio.sleep(0.3)
+        self.assertFalse(reload.done())  # the code is still on its way to the lock
+        release.set()
+        await work
+        await reload
+        await self.hass.async_block_till_done()
+        (info,) = self.entry.runtime_data.data["stays"].values()
+        self.assertEqual(info["locks"], {self.lock: self.zwave_calls[-1][1]["usercode"]})
+
+    async def test_a_code_that_cannot_be_removed_at_uninstall_is_remembered_and_reported(self):
+        await self.setup_entry(locks=[self.lock])
+        fail = {"clear": True}
+
+        async def flaky_clear(call):
+            if fail["clear"]:
+                raise HomeAssistantError("lock asleep")
+            self.zwave_calls.append(("clear", dict(call.data)))
+
+        self.hass.services.async_register("zwave_js", "clear_lock_usercode", flaky_clear)
+        self.calendar.events = [booking()]
+        await self.sync(at(25, 10))
+        pin = self.pin()
+        await self.hass.config_entries.async_remove(self.entry.entry_id)
+        await self.hass.async_block_till_done()
+        self.assertEqual(await self.guests(), [])
+        note = self.note(NOTE_PENDING_CLEARS)
+        self.assertIn(self.lock, note["message"])
+        self.assertIn("code slot 10", note["message"])
+        self.assertNotIn(pin, note["message"])
+        # a new install finds the list and goes on trying
+        self.calendar.events = []
+        await self.setup_entry(locks=[self.lock])
+        self.assertEqual(self.manager.data["pending_clears"], [{"lock": self.lock, "slot": 10}])
+        fail["clear"] = False
+        await self.sync(at(25, 11))
+        self.assertEqual(self.zwave_calls[-1], ("clear", {"entity_id": self.lock, "code_slot": 10}))
+        self.assertEqual(self.manager.data["pending_clears"], [])
+        self.assertIn(NOTE_PENDING_CLEARS, self.dismissed)
+
+    async def test_a_code_the_lock_never_confirmed_is_wiped_all_the_same(self):
+        await self.setup_entry(locks=[self.lock])
+        written = []
+
+        async def late_set(call):
+            written.append(dict(call.data))  # the code went in, the answer never came
+            raise HomeAssistantError("timeout")
+
+        self.hass.services.async_register("zwave_js", "set_lock_usercode", late_set)
+        self.calendar.events = [booking()]
+        await self.sync(at(25, 10))
+        self.assertEqual(len(written), 1)
+        await self.sync(at(28, 12))
+        self.assertEqual(self.zwave_calls, [("clear", {"entity_id": self.lock, "code_slot": 10})])
+
+    async def test_a_pass_asked_for_during_other_work_is_run_afterwards(self):
+        await self.setup_entry(locks=[self.lock])
+        self.calendar.events = [booking()]
+        await self.sync(at(25, 10))
+        sid = self.stay().subentry_id
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_set(call):
+            started.set()
+            await release.wait()
+
+        self.hass.services.async_register("zwave_js", "set_lock_usercode", slow_set)
+        reset = asyncio.create_task(self.manager.async_reset_credentials(sid))
+        await started.wait()
+        # the stay ends while the reset is busy with the lock: the departure must not be lost
+        self.clock["now"] = at(28, 11, 5).astimezone(UTC)
+        departure = asyncio.create_task(self.manager.async_reconcile())
+        await asyncio.sleep(0.1)
+        release.set()
+        await reset
+        await departure
+        await self.hass.async_block_till_done()
+        self.assertEqual(await self.guests(), [])
+        self.assertEqual(self.manager.stays(), {})
+
+    async def test_an_urgent_request_is_not_held_back_by_a_retry_that_waits(self):
+        await self.setup_entry()
+        await self.sync(at(23, 12))
+        await self.settle()
+        reads = self.calendar.reads
+        self.manager.async_request_reconcile(delay=600)  # a retry far in the future
+        self.manager.async_request_reconcile()  # the stay's own clock rings
+        await asyncio.sleep(0.2)
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.calendar.reads, reads + 1)
+
+    async def test_an_error_in_one_stay_does_not_stop_the_others(self):
+        await self.setup_entry()
+        self.calendar.events = [
+            booking(uid="a@airbnb.com", start=(24, 12), end=(28, 12)),
+            booking(uid="b@airbnb.com", start=(24, 12), end=(26, 12)),
+        ]
+        await self.sync(at(25, 10))
+        self.assertEqual(len(await self.guests()), 2)
+        broken = self.booked("a@airbnb.com").subentry_id
+        original = GuestManager._reconcile_stay
+
+        async def faulty(manager, sid, *args):
+            if sid == broken:
+                raise RuntimeError("boom")
+            return await original(manager, sid, *args)
+
+        saved = self.record_saves()
+        with (
+            patch.object(GuestManager, "_reconcile_stay", faulty),
+            self.assertLogs("custom_components.airbnb_guests", "ERROR"),
+        ):
+            await self.sync(at(26, 11, 5))
+        # the stay after the broken one was over: it is taken down and that is saved
+        self.assertIsNone(self.booked("b@airbnb.com"))
+        self.assertEqual(len(await self.guests()), 1)
+        self.assertEqual(list(saved[-1]["stays"]), [broken])
+
+    async def test_the_owner_is_told_when_the_booking_of_guests_in_the_house_disappears(self):
+        await self.setup_entry()
+        self.calendar.events = [booking()]
+        await self.sync(at(25, 10))
+        sid = self.stay().subentry_id
+        password = self.credentials()["password"]
+        self.calendar.events = []  # the only booking is cancelled during the stay
+        for minutes in (0, 15):
+            await self.sync(at(25, 11, minutes))
+        self.assertIsNone(self.note(f"{DOMAIN}_missing_{sid}"))
+        await self.sync(at(25, 11, 30))
+        note = self.notes[-1]
+        self.assertEqual(note["id"], f"{DOMAIN}_missing_{sid}")
+        self.assertIn("no longer in the calendar", note["message"])
+        self.assertIn("delete the stay", note["message"])
+        self.assertNotIn(password, note["message"])
+        told = len(self.notes)
+        await self.sync(at(27, 10))  # two days on: access continues and nobody is nagged
+        self.assertEqual(len(await self.guests()), 1)
+        self.assertEqual(len(self.notes), told)
+        self.calendar.events = [booking()]  # it was an error in the calendar after all
+        await self.sync(at(27, 10, 30))
+        self.assertIn(f"{DOMAIN}_missing_{sid}", self.dismissed)
+
+    async def test_disabling_removes_access_and_enabling_brings_it_back(self):
+        await self.setup_entry(locks=[self.lock])
+        self.calendar.events = [booking()]
+        await self.sync(at(25, 10))
+        first = self.credentials()
+        provider = async_get_provider(self.hass)
+        await self.hass.config_entries.async_set_disabled_by(
+            self.entry.entry_id, ConfigEntryDisabler.USER
+        )
+        await self.hass.async_block_till_done()
+        self.assertEqual(await self.guests(), [])
+        self.assertEqual(self.zwave_calls[-1], ("clear", {"entity_id": self.lock, "code_slot": 10}))
+        self.assertEqual(len(self.entry.subentries), 1)  # the stay and its settings are kept
+        with self.assertRaises(InvalidAuth):
+            await provider.async_validate_login(first["username"], first["password"])
+        await self.hass.config_entries.async_set_disabled_by(self.entry.entry_id, None)
+        await self.hass.async_block_till_done()
+        self.manager = self.entry.runtime_data
+        await self.sync(at(25, 11))
+        self.assertEqual(len(await self.guests()), 1)
+        second = self.credentials()
+        await provider.async_validate_login(second["username"], second["password"])
+        self.assertEqual(self.zwave_calls[-1][0], "set")
+        self.assertEqual(self.zwave_calls[-1][1]["usercode"], self.pin())
+
+    async def test_logins_that_could_not_be_sent_are_sent_again_with_new_passwords(self):
+        await self.setup_entry(locks=[self.lock])
+        down = {"phone": True, "tries": 0}
+
+        async def push(call):
+            down["tries"] += 1
+            if down["phone"]:
+                raise HomeAssistantError("phone unreachable")
+            self.pushed.append(call.data["message"])
+
+        self.hass.services.async_register("notify", "phone", push)
+        self.calendar.events = [booking()]
+        await self.sync(at(25, 10))
+        await self.sync()
+        await self.sync(at(25, 10, 0) + timedelta(seconds=30))
+        self.assertEqual(down["tries"], 1)  # not hammered: the next try waits a minute
+        self.assertEqual(self.pushed, [])
+        shown = self.notes[-1]["message"]
+        self.assertIn("could not be sent to notify.phone", shown)
+        self.assertNotIn("Choose a notify service", shown)  # one is chosen: do not say otherwise
+        (guest,) = await self.guests()
+        down["phone"] = False
+        await self.sync(at(25, 10, 5))
+        (again,) = await self.guests()
+        self.assertEqual(guest.id, again.id)
+        creds = self.credentials()
+        await async_get_provider(self.hass).async_validate_login(
+            creds["username"], creds["password"]
+        )
+        self.assertEqual(self.pin(), self.zwave_calls[-1][1]["usercode"])
+        self.assertIn("sent to your notify service", self.notes[-1]["message"])
+        sent = len(self.pushed)
+        await self.sync(at(25, 10, 10))
+        self.assertEqual(len(self.pushed), sent)  # delivered once, not again
+
+    async def test_a_dead_lock_is_tried_less_and_less_and_the_other_lock_is_left_alone(self):
+        dead = (
+            er.async_get(self.hass)
+            .async_get_or_create("lock", "zwave_js", "garage", suggested_object_id="garage")
+            .entity_id
+        )
+        attempts = []
+
+        async def set_code(call):
+            attempts.append(call.data["entity_id"])
+            if call.data["entity_id"] == dead:
+                raise HomeAssistantError("no answer")
+
+        self.hass.services.async_register("zwave_js", "set_lock_usercode", set_code)
+        await self.setup_entry(locks=[self.lock, dead])
+        self.calendar.events = [booking()]
+        for minute in range(61):
+            await self.sync(at(25, 10) + timedelta(minutes=minute))
+        self.assertEqual(attempts.count(self.lock), 1)
+        self.assertEqual(attempts.count(dead), 6)  # after 0, 1, 3, 7, 15 and 31 minutes
+        await self.hass.services.async_call(DOMAIN, "refresh", {}, blocking=True)
+        self.assertEqual(attempts.count(dead), 7)  # the owner asked: tried at once
+        self.assertEqual(attempts.count(self.lock), 1)
+
+    async def test_a_registry_change_updates_the_rights_only_and_nothing_is_written_twice(self):
+        await self.setup_entry()
+        self.calendar.events = [booking()]
+        await self.sync(at(25, 10))
+        (guest,) = await self.guests()
+        while self.manager._rights_debounce is not None:  # let earlier changes settle first
+            await asyncio.sleep(0.2)
+        await self.settle()
+        reads = self.calendar.reads
+        saved = self.record_saves()
+        with patch("custom_components.airbnb_guests.manager.REGISTRY_DELAY", 0):
+            er.async_get(self.hass).async_update_entity(self.lamp_bedroom, area_id=self.living)
+            await asyncio.sleep(0.2)
+            await self.hass.async_block_till_done()
+        self.assertTrue(guest.permissions.check_entity(self.lamp_bedroom, "control"))
+        self.assertEqual(self.calendar.reads, reads)  # no full pass
+        await self.sync()
+        await self.sync()
+        self.assertEqual(saved, [])  # nothing changed, so nothing was written to disk
+
+    async def test_a_deleted_booking_is_remembered_through_a_bad_read_and_forgotten_in_time(self):
+        await self.setup_entry()
+        self.calendar.events = [booking()]
+        await self.sync(at(23, 12))
+        self.hass.config_entries.async_remove_subentry(self.entry, self.stay().subentry_id)
+        await self.hass.async_block_till_done()
+        await self.sync()
+        other = booking(uid="other@airbnb.com", start=(10, 1), end=(12, 1))
+        self.calendar.events = [other]  # one read without the booking
+        await self.sync(at(23, 13))
+        self.calendar.events = [booking(), other]
+        await self.sync(at(23, 14))
+        self.assertIsNone(self.booked())  # still deleted
+        self.calendar.events = [other]
+        await self.sync(at(23, 15) + timedelta(days=29))
+        self.assertEqual(self.manager.data["dismissed"], ["abc@airbnb.com"])
+        await self.sync(at(23, 15) + timedelta(days=31))
+        self.assertEqual(self.manager.data["dismissed"], [])
+        self.assertEqual(self.manager.data["dismissed_at"], {})
+
+    async def test_data_stored_by_version_0_3_0_loads_and_nothing_is_taken_from_the_guest(self):
+        await self.setup_entry(locks=[self.lock])
+        self.calendar.events = [booking()]
+        await self.sync(at(25, 10))
+        creds = self.credentials()
+        (guest,) = await self.guests()
+        old = copy.deepcopy(self.manager.data)
+        old.pop("dismissed_at")
+        for info in old["stays"].values():
+            for key in ("pin_random", "missing_since", "missing_counted", "missing_notified"):
+                info.pop(key)
+            info.pop("unsent")
+            for rec in info["created"]:
+                rec.pop("sent")
+        await self.manager._store.async_save(old)
+        pushes, calls = len(self.pushed), len(self.zwave_calls)
+        await self.reload()
+        await self.sync(at(25, 11))
+        (again,) = await self.guests()
+        self.assertEqual(guest.id, again.id)
+        self.assertEqual(len(self.pushed), pushes)
+        self.assertEqual(len(self.zwave_calls), calls)
+        await async_get_provider(self.hass).async_validate_login(
+            creds["username"], creds["password"]
+        )
+
+    async def test_only_an_administrator_can_start_a_refresh(self):
+        await self.setup_entry()
+        await self.sync(at(23, 12))
+        kid = await self.hass.auth.async_create_user("Kid", group_ids=[GROUP_ID_USER])
+        await self.settle()
+        reads = self.calendar.reads
+        with self.assertRaises(Unauthorized):
+            await self.hass.services.async_call(
+                DOMAIN, "refresh", {}, blocking=True, context=Context(user_id=kid.id)
+            )
+        self.assertEqual(self.calendar.reads, reads)
+        await self.hass.services.async_call(
+            DOMAIN, "refresh", {}, blocking=True, context=Context(user_id=self.owner.id)
+        )
+        self.assertEqual(self.calendar.reads, reads + 1)
+
+
+class OverlapTests(HaCase):
+    """An existing user can be attached to one stay at a time."""
+
+    async def two_stays(self):
+        await self.setup_entry()
+        self.calendar.events = [
+            booking(uid="a@airbnb.com", start=(24, 12), end=(28, 12)),
+            booking(uid="b@airbnb.com", start=(26, 12), end=(30, 12)),
+        ]
+        await self.sync(at(23, 12))
+        return self.booked("a@airbnb.com"), self.booked("b@airbnb.com")
+
+    async def edit(self, sub, users):
+        flow = await self.hass.config_entries.subentries.async_init(
+            (self.entry.entry_id, "stay"),
+            context={"source": "reconfigure", "subentry_id": sub.subentry_id},
+        )
+        return await self.hass.config_entries.subentries.async_configure(
+            flow["flow_id"],
+            {"guests": 0, "start_offset": 0, "end_offset": 0, "extra_user_ids": users},
+        )
+
+    async def test_the_form_refuses_a_user_who_is_in_an_overlapping_stay(self):
+        first, second = await self.two_stays()
+        anna = await self.hass.auth.async_create_user("Anna", group_ids=[GROUP_ID_READ_ONLY])
+        self.assertEqual((await self.edit(first, [anna.id]))["type"], "abort")
+        refused = await self.edit(second, [anna.id])
+        self.assertEqual(refused["errors"], {"extra_user_ids": "user_in_other_stay"})
+        self.assertEqual(self.booked("b@airbnb.com").data["extra_user_ids"], [])
+
+    async def test_a_user_in_two_stays_is_never_given_more_rights_afterwards(self):
+        first, second = await self.two_stays()
+        anna = await self.hass.auth.async_create_user("Anna", group_ids=[GROUP_ID_READ_ONLY])
+        self.assertFalse(anna.permissions.check_entity(self.lamp_bedroom, "control"))
+        for sub in (first, second):  # as stored by a version without the check in the form
+            self.hass.config_entries.async_update_subentry(
+                self.entry, sub, data={**sub.data, "guests": 0, "extra_user_ids": [anna.id]}
+            )
+        await self.sync(at(27, 10))  # both stays are running
+        group_a = self.manager.info(first.subentry_id)["group_id"]
+        group_b = self.manager.info(second.subentry_id)["group_id"]
+        self.assertEqual([g.id for g in anna.groups], [group_a])
+        self.assertEqual(self.manager.info(second.subentry_id)["attached"], {})
+        await self.sync()
+        self.assertEqual([g.id for g in anna.groups], [group_a])  # not moved back and forth
+        await self.sync(at(28, 12))  # the first stay ends: the second takes the user over
+        await self.sync()
+        self.assertEqual([g.id for g in anna.groups], [group_b])
+        await self.sync(at(30, 12))
+        self.assertEqual([g.id for g in anna.groups], [GROUP_ID_READ_ONLY])
+        self.assertFalse(anna.permissions.check_entity(self.lamp_bedroom, "control"))
+
+
+class ScriptLockTests(HaCase):
+    """Locks that are driven by the owner's two scripts, with real scripts."""
+
+    extra_config = {
+        "script": {
+            "guest_set_code": {
+                "sequence": [
+                    # the example from the guides: run only when no user is behind the call
+                    {"condition": "template", "value_template": "{{ context.user_id is none }}"},
+                    {
+                        "action": "test.record",
+                        "data": {
+                            "what": "set",
+                            "lock_entity": "{{ lock_entity }}",
+                            "slot": "{{ slot }}",
+                            "code": "{{ code }}",
+                        },
+                    },
+                ]
+            },
+            "guest_clear_code": {
+                "sequence": [
+                    {"condition": "template", "value_template": "{{ context.user_id is none }}"},
+                    {
+                        "action": "test.record",
+                        "data": {
+                            "what": "clear",
+                            "lock_entity": "{{ lock_entity }}",
+                            "slot": "{{ slot }}",
+                        },
+                    },
+                ]
+            },
+            "broken_set_code": {"sequence": [{"action": "test.fail"}]},
+        }
+    }
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.recorded = []
+
+        async def record(call):
+            self.recorded.append(dict(call.data))
+
+        async def fail(call):
+            raise HomeAssistantError("the lock said no")
+
+        self.hass.services.async_register("test", "record", record)
+        self.hass.services.async_register("test", "fail", fail)
+        self.other = (
+            er.async_get(self.hass)
+            .async_get_or_create("lock", "yale", "back", suggested_object_id="back_door")
+            .entity_id
+        )
+
+    async def test_scripts_work_after_their_entity_id_was_changed(self):
+        er.async_get(self.hass).async_update_entity(
+            "script.guest_set_code", new_entity_id="script.door_code_on"
+        )
+        await self.hass.async_block_till_done()
+        await self.setup_entry(
+            set_script="script.door_code_on", clear_script="script.guest_clear_code"
+        )
+        self.hass.config_entries.async_update_entry(
+            self.entry, options={**self.entry.options, "locks": [self.other]}
+        )
+        await self.hass.async_block_till_done()
+        self.calendar.events = [booking()]
+        await self.sync(at(25, 10))
+        (written,) = self.recorded
+        self.assertEqual(
+            (written["what"], written["lock_entity"], written["slot"]), ("set", self.other, 10)
+        )
+        self.assertEqual(str(written["code"]).zfill(6), self.pin())
+        await self.sync(at(28, 12))
+        self.assertEqual(
+            self.recorded[-1], {"what": "clear", "lock_entity": self.other, "slot": 10}
+        )
+
+    async def test_a_script_that_fails_is_not_taken_for_a_written_code(self):
+        await self.setup_entry(
+            set_script="script.broken_set_code", clear_script="script.guest_clear_code"
+        )
+        self.hass.config_entries.async_update_entry(
+            self.entry, options={**self.entry.options, "locks": [self.other]}
+        )
+        await self.hass.async_block_till_done()
+        self.calendar.events = [booking()]
+        await self.sync(at(25, 10))
+        self.assertEqual(self.manager.info(self.stay().subentry_id)["locks"], {self.other: None})
+        self.assertIn("could not be written yet", self.pushed[-1])
+
+    async def test_the_example_condition_stops_a_script_that_a_user_runs(self):
+        kid = await self.hass.auth.async_create_user("Kid", group_ids=[GROUP_ID_USER])
+        variables = {"lock_entity": self.other, "slot": 12, "code": "111111", "name": "x"}
+        as_kid = Context(user_id=kid.id)
+        await self.hass.services.async_call(
+            "script", "guest_set_code", variables, blocking=True, context=as_kid
+        )
+        await self.hass.services.async_call(
+            "script",
+            "turn_on",
+            {"entity_id": "script.guest_set_code", "variables": variables},
+            blocking=True,
+            context=as_kid,
+        )
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.recorded, [])
+        # the integration calls the script without a user: it runs
+        await locks.async_set_code(
+            self.hass,
+            {"set_script": "script.guest_set_code", "clear_script": "script.guest_clear_code"},
+            self.other,
+            12,
+            "111111",
+            "x",
+        )
+        self.assertEqual(len(self.recorded), 1)
 
 
 if __name__ == "__main__":

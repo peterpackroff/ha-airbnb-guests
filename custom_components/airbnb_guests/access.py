@@ -104,6 +104,13 @@ def is_real_lock(hass: HomeAssistant, entity_id: str) -> bool:
     return entry is None or entry.platform != DOMAIN
 
 
+def is_stay_entity(hass: HomeAssistant, entity_id: str) -> bool:
+    """A status sensor or button of a stay. Its name carries that stay's booking, so it is
+    never handed to guests, whatever area it was put in."""
+    entry = er.async_get(hass).async_get(entity_id)
+    return entry is not None and entry.platform == DOMAIN and entry.domain != "lock"
+
+
 def door_unique_id(lock_entity: str) -> str:
     """The unique id of the guest door that stands in for a real lock."""
     return f"{_DOOR_PREFIX}{lock_entity}"

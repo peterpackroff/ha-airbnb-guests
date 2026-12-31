@@ -47,8 +47,8 @@ from .const import (
     CONF_USER_PREFIX,
     DEFAULTS,
     DOMAIN,
-    PIN_MODE_PHONE,
-    PIN_MODE_RANDOM,
+    PIN_MODES,
+    SHARED_NOTIFY,
     SOURCE_MANUAL,
     ST_AREAS,
     ST_DASHBOARDS,
@@ -128,7 +128,7 @@ def _locks_fields() -> dict[Any, Any]:
         probatio.Required(CONF_SLOT_COUNT): _number(1, 100),
         probatio.Required(CONF_PIN_MODE): selector.SelectSelector(
             selector.SelectSelectorConfig(
-                options=[PIN_MODE_RANDOM, PIN_MODE_PHONE],
+                options=list(PIN_MODES),
                 translation_key="pin_mode",
                 mode=selector.SelectSelectorMode.DROPDOWN,
             )
@@ -219,6 +219,15 @@ class AirbnbGuestsOptionsFlow(OptionsFlow):
             step_id="init", menu_options=["general", "access", "locks", "notifications"]
         )
 
+    def _submitted(self, fields: dict[Any, Any], user_input: dict[str, Any]) -> dict[str, Any]:
+        """The settings as they will be saved: what was typed, on top of what is stored.
+
+        A cleared optional field is simply missing from the form data, so it is emptied
+        here. Checks must look at this, never at the stored values alone.
+        """
+        cleared = {k.schema: _EMPTY[k.schema] for k in fields if isinstance(k, probatio.Optional)}
+        return _normalize({**DEFAULTS, **self.config_entry.options, **cleared, **user_input})
+
     async def _save(
         self,
         step_id: str,
@@ -230,11 +239,7 @@ class AirbnbGuestsOptionsFlow(OptionsFlow):
     ) -> Any:
         options = {**DEFAULTS, **self.config_entry.options}
         if user_input is not None and not errors:
-            # Cleared optional fields are simply missing from the form data.
-            cleared = {
-                k.schema: _EMPTY[k.schema] for k in fields if isinstance(k, probatio.Optional)
-            }
-            return self.async_create_entry(data=_normalize({**options, **cleared, **user_input}))
+            return self.async_create_entry(data=self._submitted(fields, user_input))
         schema = probatio.Schema(fields)
         suggested = {**options, **(user_input or {}), **(suggested_patch or {})}
         return self.async_show_form(
@@ -248,7 +253,20 @@ class AirbnbGuestsOptionsFlow(OptionsFlow):
         return await self._save("general", _general_fields(), user_input)
 
     async def async_step_notifications(self, user_input: dict[str, Any] | None = None) -> Any:
-        return await self._save("notifications", _notify_fields(), user_input)
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            target = str(user_input.get(CONF_NOTIFY) or "").strip()
+            domain, _, service = target.partition(".")
+            if target in SHARED_NOTIFY or "persistent_notification" in target:
+                # every phone in the house, or the notifications every user can read
+                errors[CONF_NOTIFY] = "notify_shared"
+            elif target and (
+                domain != "notify" or not self.hass.services.has_service(domain, service)
+            ):
+                errors[CONF_NOTIFY] = "notify_unknown"
+            if target:
+                user_input = {**user_input, CONF_NOTIFY: target}
+        return await self._save("notifications", _notify_fields(), user_input, errors)
 
     async def async_step_access(self, user_input: dict[str, Any] | None = None) -> Any:
         panels = access.available_panels(self.hass)
@@ -270,9 +288,10 @@ class AirbnbGuestsOptionsFlow(OptionsFlow):
     async def async_step_locks(self, user_input: dict[str, Any] | None = None) -> Any:
         errors: dict[str, str] = {}
         placeholders: dict[str, str] = {}
+        fields = _locks_fields()
         if user_input is not None:
-            merged = {**DEFAULTS, **self.config_entry.options, **user_input}
-            merged = _normalize(merged)
+            # the new values: a script that was just cleared must not count as chosen
+            merged = self._submitted(fields, user_input)
             bad = [
                 lock
                 for lock in merged.get(CONF_LOCKS, [])
@@ -281,7 +300,7 @@ class AirbnbGuestsOptionsFlow(OptionsFlow):
             if bad:
                 errors["base"] = "unsupported_lock"
                 placeholders["locks"] = ", ".join(bad)
-        return await self._save("locks", _locks_fields(), user_input, errors, placeholders)
+        return await self._save("locks", fields, user_input, errors, placeholders)
 
 
 def _panel_selector(panels: dict[str, str]) -> Any:
@@ -312,6 +331,20 @@ def _from_form_datetime(value: str) -> str | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=dt_util.get_default_time_zone())
     return parsed.isoformat()
+
+
+def _window_of(data: dict[str, Any], settings: dict[str, Any]) -> Any:
+    """A stay's access window from its stored values, or None if it has none."""
+    start = dt_util.parse_datetime(str(data.get("start") or ""))
+    end = dt_util.parse_datetime(str(data.get("end") or ""))
+    if start is None or end is None:
+        return None
+    defaults = stay_defaults(settings)
+    offsets = [
+        int(defaults[key] if data.get(key) is None else data[key])
+        for key in (ST_START_OFFSET, ST_END_OFFSET)
+    ]
+    return activation_window(start, end, *offsets)
 
 
 class StayFlow(ConfigSubentryFlow):
@@ -398,6 +431,21 @@ class StayFlow(ConfigSubentryFlow):
                     is None
                 ):
                     errors["base"] = "invalid_period"
+            if not errors and data.get(ST_USERS):
+                # A user can sit in one stay group at a time: two stays that overlap would
+                # move the user back and forth and lose track of the rights to give back.
+                mine = _window_of(data, settings)
+                for other in entry.subentries.values():
+                    if other.subentry_type != SUBENTRY_STAY or (
+                        sub is not None and other.subentry_id == sub.subentry_id
+                    ):
+                        continue
+                    if not set(other.data.get(ST_USERS) or []) & set(data[ST_USERS]):
+                        continue
+                    theirs = _window_of(dict(other.data), settings)
+                    if mine and theirs and mine[0] < theirs[1] and theirs[0] < mine[1]:
+                        errors[ST_USERS] = "user_in_other_stay"
+                        break
             if not errors:
                 title = stay_title(data)
                 if sub is None:

@@ -37,7 +37,7 @@ def available(hass: HomeAssistant) -> bool:
 async def async_send(hass: HomeAssistant, to: str, subject: str, body: str) -> None:
     """Mail one message to one address using the SMTP integration's own connection."""
     if not valid_address(to):
-        raise MailError(f"'{to}' is not an e-mail address")
+        raise MailError("The guest's address is not an e-mail address")
     entry = _smtp_entry(hass)
     if entry is None:
         raise MailError("The SMTP integration is not set up")
