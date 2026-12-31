@@ -21,6 +21,8 @@ How it is done, and why it is safe to remove again:
   stays. Commands registered later are wrapped at the next check (when an integration
   loads, every 30 seconds and at every pass).
 * HTTP: each route's handler is replaced by a wrapper around the original in the same way.
+* Phone app: its webhooks carry no user but render templates, so each one is wrapped and
+  answers nothing while its owner is a guest (a user attached to a stay may have the app).
 * Uninstalling puts every original back.
 
 Verified against Home Assistant 2026.12.1. A new version can add commands; they are refused
@@ -33,7 +35,7 @@ from __future__ import annotations
 import functools
 import logging
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import Any
 
@@ -65,6 +67,8 @@ BUILT_IN_DASHBOARDS = frozenset({"lovelace", "home", "light", "climate", "securi
 ALWAYS_PANELS = frozenset({"profile", "notfound"})  # the user's own page, and "no such page"
 _MARK = "_airbnb_guests_guard"
 _WS = "websocket_api"
+_WEBHOOKS = "webhook"  # where Home Assistant keeps the registered webhooks
+_APP = "mobile_app"
 
 # --- who is a guest, and what is theirs -----------------------------------------------------------
 
@@ -797,6 +801,29 @@ def _guard_route(hass: HomeAssistant, route: AbstractRoute, original: Any) -> An
     return guarded
 
 
+# --- the phone app's webhooks --------------------------------------------------------------------
+
+
+def _app_user_id(hass: HomeAssistant, webhook_id: str) -> str | None:
+    """Whose phone a webhook of the app belongs to."""
+    for entry in hass.config_entries.async_entries(_APP):
+        if entry.data.get("webhook_id") == webhook_id:
+            return entry.data.get("user_id")
+    return None
+
+
+def _guard_webhook(original: Any) -> Any:
+    async def guarded(hass: HomeAssistant, webhook_id: str, request: web.Request) -> Any:
+        user_id = _app_user_id(hass, webhook_id)
+        if user_id is not None and is_guest(await hass.auth.async_get_user(user_id)):
+            _LOGGER.debug("Refused the phone app of a guest")
+            return web.Response(status=403, text="403: Forbidden")
+        return await original(hass, webhook_id, request)
+
+    setattr(guarded, _MARK, original)
+    return guarded
+
+
 # --- installing and removing ----------------------------------------------------------------------
 
 
@@ -804,6 +831,7 @@ def _guard_route(hass: HomeAssistant, route: AbstractRoute, original: Any) -> An
 class _State:
     ws: dict[str, tuple[Any, tuple[Any, Any]]] = field(default_factory=dict)
     http: dict[AbstractRoute, tuple[Any, Any]] = field(default_factory=dict)
+    hooks: dict[str, tuple[Any, Any]] = field(default_factory=dict)
     unsubs: list[CALLBACK_TYPE] = field(default_factory=list)
     warned: bool = False
 
@@ -832,6 +860,14 @@ def async_refresh(hass: HomeAssistant, *_: Any) -> None:
             guarded = _guard_command(command, handler)
             state.ws[command] = (guarded, entry)
             handlers[command] = (guarded, schema)
+    hooks = hass.data.get(_WEBHOOKS)
+    if isinstance(hooks, dict):
+        for webhook_id, hook in list(hooks.items()):
+            if hook.domain != _APP or getattr(hook.handler, _MARK, None) is not None:
+                continue
+            guarded_hook = replace(hook, handler=_guard_webhook(hook.handler))
+            state.hooks[webhook_id] = (guarded_hook, hook)
+            hooks[webhook_id] = guarded_hook
     for route in _routes(hass):
         original = getattr(route, "_handler", None)
         if original is None or route.handler is not original:
@@ -875,6 +911,11 @@ def async_uninstall(hass: HomeAssistant) -> None:
             current = handlers.get(command)
             if current is not None and current[0] is guarded:
                 handlers[command] = entry
+    hooks = hass.data.get(_WEBHOOKS)
+    if isinstance(hooks, dict):
+        for webhook_id, (guarded_hook, hook) in state.hooks.items():
+            if hooks.get(webhook_id) is guarded_hook:
+                hooks[webhook_id] = hook
     for route, (guarded_route, original) in state.http.items():
         if getattr(route, "_handler", None) is guarded_route:
             route._handler = original  # noqa: SLF001
