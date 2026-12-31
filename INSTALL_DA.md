@@ -35,6 +35,9 @@ Ved en opdatering skal Home Assistant genstartes bagefter.
 - **Areas**: gæsterne kan kun se og styre entiteter i de valgte områder.
 - **Dashboards**: kun disse vises i gæsternes sidemenu, og det første bliver deres startside.
 - **Extra entities**: fx dørlåsen, hvis den ikke ligger i et område.
+- **Dørlåse**: gæster får aldrig selve låsen, for så kunne de selv lægge og slette dørkoder på den.
+  Vælger du en lås (som ekstra entitet eller via dens område), får gæsterne i stedet en **gæstedør**, fx `lock.front_door_guests`, som kun kan låse og låse op.
+  Sæt gæstedøren, ikke selve låsen, på de dashboards, gæsterne bruger.
 
 Nye ophold starter som en kopi af disse valg. Et ophold, der allerede findes, ændres ikke.
 

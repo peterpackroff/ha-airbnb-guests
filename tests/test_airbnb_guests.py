@@ -29,6 +29,8 @@ from homeassistant.auth.providers.homeassistant import InvalidAuth, async_get_pr
 from homeassistant.components.calendar import CalendarEntity, CalendarEvent
 from homeassistant.components.calendar.const import DATA_COMPONENT as CALENDAR_DATA
 from homeassistant.components.frontend.storage import async_user_store
+from homeassistant.components.lock import DATA_COMPONENT as LOCK_DATA
+from homeassistant.components.lock import LockEntity
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import area_registry as ar
@@ -73,6 +75,28 @@ class FakeCalendar(CalendarEntity):
         if self.broken:
             raise HomeAssistantError("feed down")
         return list(self.events)
+
+
+class FakeLock(LockEntity):
+    """A real lock entity of another integration; it records who operated it."""
+
+    _attr_name = "Back door"
+    _attr_unique_id = "back_door"
+
+    def __init__(self):
+        self.entity_id = "lock.back_door"
+        self._attr_is_locked = True
+        self.operated = []
+
+    async def async_lock(self, **kwargs):
+        self.operated.append(("lock", self._context.user_id))
+        self._attr_is_locked = True
+        self.async_write_ha_state()
+
+    async def async_unlock(self, **kwargs):
+        self.operated.append(("unlock", self._context.user_id))
+        self._attr_is_locked = False
+        self.async_write_ha_state()
 
 
 class ParsingTests(unittest.TestCase):
@@ -264,6 +288,15 @@ class HaCase(unittest.IsolatedAsyncioTestCase):
         match = re.search(r"Door code: `(\d+)`", self.pushed[-1])
         return match.group(1) if match else None
 
+    @property
+    def door(self):
+        """The guest door that stands in for the lock: the only lock entity a guest gets."""
+        entity_id = er.async_get(self.hass).async_get_entity_id(
+            "lock", DOMAIN, access.door_unique_id(self.lock)
+        )
+        self.assertIsNotNone(entity_id)
+        return entity_id
+
 
 class StayLifecycleTests(HaCase):
     async def test_booking_becomes_a_stay_group_before_arrival_without_any_logins(self):
@@ -279,7 +312,7 @@ class StayLifecycleTests(HaCase):
         self.assertTrue(access.group_exists(self.hass, info["group_id"]))
         policy = self.hass.auth._store._groups[info["group_id"]].policy
         allowed = set(policy["entities"]["entity_ids"])
-        self.assertEqual(allowed, {self.lamp_living, self.lock})
+        self.assertEqual(allowed, {self.lamp_living, self.door})
 
     async def test_login_exists_only_inside_the_window_with_offsets_in_both_directions(self):
         await self.setup_entry(start_offset=-120, end_offset=60)
@@ -399,7 +432,9 @@ class AccessTests(HaCase):
         check = guest.permissions.check_entity
         self.assertTrue(check(self.lamp_living, "read"))
         self.assertTrue(check(self.lamp_living, "control"))
-        self.assertTrue(check(self.lock, "control"))
+        self.assertTrue(check(self.door, "control"))
+        self.assertFalse(check(self.lock, "read"))
+        self.assertFalse(check(self.lock, "control"))
         self.assertFalse(check(self.lamp_bedroom, "read"))
         self.assertFalse(check(self.lamp_bedroom, "control"))
         self.assertFalse(check("sensor.unrelated", "read"))
@@ -908,7 +943,7 @@ class EndToEndTests(HaCase):
 
         reply = await self.ws_call(token, {"type": "get_states"})
         seen = {state["entity_id"] for state in reply["result"]}
-        self.assertEqual(seen, {self.lamp_living, self.lock})
+        self.assertEqual(seen, {self.lamp_living, self.door})
 
         self.assertEqual(await self.rest_status(token, self.lamp_living), 200)
         self.assertEqual(await self.rest_status(token, self.lamp_bedroom), 401)
@@ -917,6 +952,79 @@ class EndToEndTests(HaCase):
         reply = await self.ws_call(token, {"type": "config/auth/list"})
         self.assertFalse(reply["success"])
         self.assertEqual(reply["error"]["code"], "unauthorized")
+
+    async def test_a_guest_can_lock_and_unlock_the_door_but_never_reach_the_lock_itself(self):
+        back = FakeLock()
+        await self.hass.data[LOCK_DATA].async_add_entities([back])
+        await self.setup_entry(extra_entities=[back.entity_id])
+        self.calendar.events = [booking()]
+        await self.sync(at(25, 10))
+        (guest,) = await self.guests()
+        token = await self.token_for(guest)
+        door = er.async_get(self.hass).async_get_entity_id(
+            "lock", DOMAIN, access.door_unique_id(back.entity_id)
+        )
+        self.assertEqual(door, "lock.back_door_guests")
+        self.assertEqual(self.hass.states.get(door).state, "locked")
+
+        # the lock itself: no state, no unlocking, and none of the lock's own services
+        reply = await self.ws_call(token, {"type": "get_states"})
+        seen = {state["entity_id"] for state in reply["result"]}
+        self.assertEqual(seen, {self.lamp_living, door})
+        self.assertEqual(await self.rest_status(token, back.entity_id), 401)
+        direct = {"type": "call_service", "domain": "lock", "service": "unlock"}
+        reply = await self.ws_call(token, {**direct, "target": {"entity_id": back.entity_id}})
+        self.assertFalse(reply["success"])
+        self.assertIn("Unauthorized", reply["error"]["message"])
+        self.assertEqual(back.operated, [])
+        self.assertFalse(guest.permissions.check_entity(back.entity_id, "control"))
+        self.assertFalse(guest.permissions.check_entity(back.entity_id, "read"))
+
+        # the guest door: unlocks and locks the real lock, as Home Assistant itself
+        reply = await self.ws_call(token, {**direct, "target": {"entity_id": door}})
+        self.assertTrue(reply["success"], reply)
+        await self.hass.async_block_till_done()
+        self.assertEqual(back.operated, [("unlock", None)])
+        self.assertEqual(self.hass.states.get(door).state, "unlocked")
+        reply = await self.ws_call(
+            token, {**direct, "service": "lock", "target": {"entity_id": door}}
+        )
+        self.assertTrue(reply["success"], reply)
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.hass.states.get(door).state, "locked")
+
+    async def test_a_lock_in_an_allowed_area_is_swapped_for_its_guest_door(self):
+        er.async_get(self.hass).async_update_entity(self.lock, area_id=self.living)
+        await self.setup_entry(extra_entities=[])
+        self.calendar.events = [booking()]
+        await self.sync(at(25, 10))
+        (guest,) = await self.guests()
+        self.assertTrue(guest.permissions.check_entity(self.door, "control"))
+        self.assertFalse(guest.permissions.check_entity(self.lock, "control"))
+        self.assertEqual(self.hass.states.get(self.door).state, "locked")
+        self.hass.states.async_set(self.lock, "unlocked")
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.hass.states.get(self.door).state, "unlocked")
+
+    async def test_the_guest_door_goes_when_no_guest_is_given_the_lock_any_more(self):
+        await self.setup_entry()
+        self.calendar.events = [booking()]
+        await self.sync(at(25, 10))
+        door = self.door
+        self.assertIsNotNone(self.hass.states.get(door))
+        self.hass.config_entries.async_update_entry(
+            self.entry, options={**self.entry.options, "extra_entities": []}
+        )
+        sub = self.stay()
+        self.hass.config_entries.async_update_subentry(
+            self.entry, sub, data={**sub.data, "extra_entities": []}
+        )
+        await self.hass.async_block_till_done()
+        await self.sync()
+        self.assertIsNone(er.async_get(self.hass).async_get(door))
+        self.assertIsNone(self.hass.states.get(door))
+        (guest,) = await self.guests()
+        self.assertFalse(guest.permissions.check_entity(door, "control"))
 
     async def test_guest_is_locked_out_the_moment_the_stay_ends(self):
         await self.setup_entry()
@@ -1033,7 +1141,7 @@ class InviteTests(HaCase):
 
         token = await EndToEndTests.token_for(self, mum)
         reply = await EndToEndTests.ws_call(self, token, {"type": "get_states"})
-        self.assertEqual({s["entity_id"] for s in reply["result"]}, {self.lamp_living, self.lock})
+        self.assertEqual({s["entity_id"] for s in reply["result"]}, {self.lamp_living, self.door})
 
     async def test_the_limit_is_enforced(self):
         sub, info = await self.open_stay()

@@ -1,6 +1,6 @@
 # Local verification
 
-## Version 0.2.0
+## Version 0.3.0
 
 The integration was tested against a real, isolated Home Assistant **2026.12.1** (official stable container, image digest `sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630`, Python 3.14). Each test boots a full Home Assistant with the real frontend, HTTP server, calendar component, auth system and storage. The Airbnb calendar is a stand-in calendar entity; locks are stand-in services. No real household devices, guests or production Home Assistant are touched.
 
@@ -10,6 +10,7 @@ What the suite proves:
 - **Offsets.** A start offset of `-120` and an end offset of `+60` create the login two hours before check-in and keep it one hour after check-out. Negative end offsets end access early. Extending a booking moves the end without touching the guest.
 - **Logins.** Guests are created only inside the window, belong to the stay group only, are never administrators, and their password works for login. After the window the login, credentials, group and sessions are gone. Several logins per stay get distinct names and passwords.
 - **Permissions.** Real WebSocket and REST requests as a guest: `get_states` returns only the entities in the chosen areas plus extra entities, REST reads outside them are refused, administrator commands are refused, and the same token stops working the moment the stay ends. Moving a device between areas updates the group. No areas means no access. An administrator moving a guest to another group in the user editor is undone at the next pass.
+- **Guest doors.** A real lock never reaches a guest, whether it was chosen as an extra entity or through its area: the group gets a guest door instead. Real WebSocket and REST requests as a guest: the lock's state is hidden, `lock.unlock` on the lock itself is refused, and the same call on the guest door unlocks and locks the real lock. The guest door follows the lock's state and is removed when no guest is given the lock any more.
 - **Attached users.** An existing user is restricted while the stay is active and restored (groups and sidebar settings) afterwards. Administrators and the owner can never be attached or removed.
 - **Sidebar.** Only the chosen dashboards are shown and the first becomes the start page.
 - **Door codes.** Written at check-in to a free slot, wiped at check-out; the phone-digit and fixed codes work; an unreachable lock is retried; a wipe that fails is queued and retried until it works, even after the stay is gone; overlapping stays get separate slots and codes; the two-script fallback works for other locks.
