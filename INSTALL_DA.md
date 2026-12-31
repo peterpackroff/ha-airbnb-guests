@@ -51,13 +51,13 @@ Tilknyttede brugere (kun ikke-administratorer) bliver begrænset til opholdets g
 
 Hvert ophold har et personligt link, hvor gæsten selv opretter ekstra brugere til dem, de rejser med.
 Brugerne får præcis samme områder og dashboards som opholdet, og de slettes, når opholdet slutter.
-Linket virker kun, mens adgangen er åben, og står i notifikationen, når adgangen starter.
+Linket virker kun, mens adgangen er åben, og sendes til din notify-tjeneste, når adgangen starter.
 
 - Antal brugere pr. ophold: **Configure → Calendar, times and offsets → Logins a guest can create themselves** (0 slår det fra).
 - Mail til gæsten: Airbnb deler ikke gæstens e-mail, så skriv den på opholdet under **Edit stay → Guest e-mail**.
   Det kræver, at **SMTP**-integrationen er sat op under **Settings → Devices & services**.
   Knappen **Send invitation** på opholdet sender mailen igen.
-- Uden SMTP eller uden e-mail står linket kun i notifikationen, og du sender det selv.
+- Uden SMTP eller uden e-mail får kun din notify-tjeneste linket, og du sender det selv.
 
 ## 7. Dørkode (valgfrit)
 
@@ -72,7 +72,7 @@ Koden skrives, når adgangen åbner, og slettes, når den lukker.
 
 1. Tryk **Add stay**. Giv det et navn, og sæt ankomst til om et par minutter og afrejse til om en time.
 2. Vælg ét testområde og ét dashboard.
-3. Når adgangen åbner, dukker en notifikation op med brugernavn, adgangskode, invitationslink og eventuel dørkode.
+3. Når adgangen åbner, får din telefon brugernavn, adgangskode, invitationslink og eventuel dørkode (vælg først notify-tjenesten under **Configure → Messages**).
 4. Log ind med den bruger i et privat browservindue. Kontrollér, at kun testområdets entiteter kan styres.
 5. Åbn invitationslinket i et privat vindue, opret en ekstra bruger, og log ind med den.
 6. Slet opholdet. Brugeren, gruppen og dørkoden forsvinder med det samme.
@@ -83,7 +83,8 @@ Koden skrives, når adgangen åbner, og slettes, når den lukker.
   Dashboards i sidemenuen er kun en visning: Home Assistant kan ikke låse et dashboard til en bruger.
 - Dørlåse er kun testet mod simulerede tjenester, ikke mod en fysisk lås.
 - Home Assistant skal køre, når et ophold slutter. Efter en genstart rydder integrationen op i det, der er overskredet.
-- Adgangskoder vises kun i notifikationen, da opholdet starter. Tryk **Reset credentials** på opholdet for nye.
+- Adgangskoder sendes kun til din notify-tjeneste, da opholdet starter. Gæster kan læse Home Assistants notifikationer, så de står ikke der. Tryk **Reset credentials** på opholdet for nye.
+  Brugere, gæsten selv har oprettet via invitationslinket, slettes samtidig og oprettes igen via det nye link.
 
 ## Opdatering og afinstallation
 

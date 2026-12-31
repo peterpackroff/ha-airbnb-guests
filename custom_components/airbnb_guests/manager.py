@@ -121,6 +121,12 @@ _TEXT = {
         ),
         "invite_mailed": "The invitation was mailed to {email}.",
         "invite_failed": "The invitation could not be mailed to {email}. Send the link yourself.",
+        "sent": "Logins, door code and invitation link were sent to your notify service.",
+        "not_sent": (
+            "Logins, door code and invitation link are not shown here, because guests can read "
+            "this. Choose a notify service under Configure → Messages, then press "
+            "*Reset credentials* on the stay."
+        ),
     },
     "da": {
         "title": "Airbnb-gæster: {stay}",
@@ -136,6 +142,12 @@ _TEXT = {
         ),
         "invite_mailed": "Invitationen blev sendt på mail til {email}.",
         "invite_failed": "Invitationen kunne ikke sendes på mail til {email}. Send linket selv.",
+        "sent": "Logins, dørkode og invitationslink er sendt til din notify-tjeneste.",
+        "not_sent": (
+            "Logins, dørkode og invitationslink vises ikke her, fordi gæster kan læse det. "
+            "Vælg en notify-tjeneste under Configure → Messages, og tryk så "
+            "*Reset credentials* på opholdet."
+        ),
     },
 }
 
@@ -925,6 +937,10 @@ class GuestManager:
                 for token in list(user.refresh_tokens.values()):
                     self.hass.auth.async_remove_refresh_token(token)
                 fresh.append({"name": user.name, "username": rec["username"], "password": password})
+            # logins made on the invitation page have passwords only their owners know: delete
+            # them, so nobody stays signed in; the guest can create new ones with the new link
+            for rec in list(info["invited"]):
+                await self._remove_invited(info, rec)
             if not str(self.stay_value(sub, ST_PIN) or "").strip():
                 info["pin"] = None
             _, _ = await self._sync_locks(sub, info, self.settings)
@@ -952,19 +968,23 @@ class GuestManager:
         settings: dict[str, Any],
         fresh: list[dict[str, str]],
     ) -> None:
-        """Tell the host the logins and the door code (the only time passwords are visible)."""
+        """Send the host the logins and the door code (the only time passwords are visible).
+
+        Every signed-in user, guests too, can read Home Assistant's notifications, so the
+        secrets go to the notify service only and the notification just says what happened.
+        """
         from homeassistant.components import persistent_notification  # noqa: PLC0415
 
         text = _TEXT["da" if str(self.hass.config.language).startswith("da") else "en"]
         window = self.window(sub)
         lines = []
+        period: dict[str, str] = {}
         if window:
-            lines.append(
-                text["period"].format(
-                    start=dt_util.as_local(window[0]).strftime("%d/%m %H:%M"),
-                    end=dt_util.as_local(window[1]).strftime("%d/%m %H:%M"),
-                )
-            )
+            period = {
+                "start": dt_util.as_local(window[0]).strftime("%d/%m %H:%M"),
+                "end": dt_util.as_local(window[1]).strftime("%d/%m %H:%M"),
+            }
+            lines.append(text["period"].format(**period))
         lines += [text["login"].format(**item) for item in fresh]
         if not fresh and not info["created"]:
             lines.append(text["no_login"])
@@ -988,19 +1008,30 @@ class GuestManager:
         lines.append(text["reset"])
         title = text["title"].format(stay=sub.title)
         message = "\n\n".join(lines)
-        persistent_notification.async_create(
-            self.hass, message, title=title, notification_id=f"{DOMAIN}_{sub.subentry_id}"
-        )
         target = str(settings[CONF_NOTIFY] or "").strip()
-        if target:
-            domain, _, service = target.partition(".")
-            if service and self.hass.services.has_service(domain, service):
-                try:
-                    await self.hass.services.async_call(
-                        domain, service, {"title": title, "message": message}, blocking=True
-                    )
-                except Exception as err:
-                    _LOGGER.warning("Could not send credentials via %s: %s", target, err)
+        domain, _, service = target.partition(".")
+        outcome = "not_sent"
+        if (
+            service
+            and domain != "persistent_notification"
+            and service != "persistent_notification"
+            and self.hass.services.has_service(domain, service)
+        ):
+            try:
+                await self.hass.services.async_call(
+                    domain, service, {"title": title, "message": message}, blocking=True
+                )
+                outcome = "sent"
+            except Exception as err:
+                _LOGGER.warning("Could not send credentials via %s: %s", target, err)
+        public = [text["period"].format(**period)] if period else []
+        public.append(text[outcome])
+        persistent_notification.async_create(
+            self.hass,
+            "\n\n".join(public),
+            title=title,
+            notification_id=f"{DOMAIN}_{sub.subentry_id}",
+        )
 
     # --- timing -------------------------------------------------------------------------------
 
