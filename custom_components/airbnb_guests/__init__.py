@@ -15,7 +15,7 @@ from .manager import GuestManager
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS = [Platform.SENSOR, Platform.BUTTON]
+PLATFORMS = [Platform.SENSOR, Platform.BUTTON, Platform.LOCK]
 
 type AirbnbGuestsConfigEntry = ConfigEntry[GuestManager]
 

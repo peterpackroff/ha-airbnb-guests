@@ -29,7 +29,7 @@ Airbnb calendars contain **dates only**, no guest names and no e-mail addresses.
 | Page | What it controls |
 | --- | --- |
 | Calendar, times and offsets | Calendar, check-in/out time, start/end offset, how far ahead stays are created, number of guest logins, how many logins a guest may create themselves, whether guests may only log in from the home network |
-| Default access for new stays | Areas, dashboards and extra entities (for example the door lock) |
+| Default access for new stays | Areas, dashboards and extra entities (for example the door lock: guests get its *guest door*, see below) |
 | Door codes | Locks, slot range, PIN type and length, scripts for unsupported locks |
 | Messages | The notify service that receives logins and codes (needed to see them), and whether the invitation is mailed to the guest |
 
@@ -66,6 +66,7 @@ This part is enforced by Home Assistant's own permission system, not by hiding t
 
 - A guest login belongs to **only** the stay's group. The group's policy lists exactly the entities in the chosen areas (plus extra entities) with read and control permission. Everything else is refused: states, history and service calls.
 - Guests are never administrators. They cannot change settings, users or dashboards.
+- A guest **never gets a real lock**. Whoever may control a lock entity in Home Assistant may also call that lock's own services, and for Z-Wave JS, ZHA and Matter locks those write and delete door codes. So every lock you choose (as an extra entity or through its area) is swapped for a **guest door**: an entity named after the lock, for example `lock.front_door_guests`, that shows the lock's state and can only lock, unlock and open it. Put the guest door, not the lock itself, on the dashboards guests use.
 - If an administrator moves a guest into another group in the user editor, it is put back at the next pass.
 - When devices move between areas, the group follows within seconds.
 

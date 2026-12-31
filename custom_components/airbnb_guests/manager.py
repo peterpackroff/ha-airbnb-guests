@@ -495,10 +495,33 @@ class GuestManager:
 
     # --- one stay -----------------------------------------------------------------------------
 
-    def _entity_ids(self, sub: ConfigSubentry) -> set[str]:
-        areas = self.stay_value(sub, ST_AREAS)
-        extra = self.stay_value(sub, ST_ENTITIES)
+    def _chosen(self, areas: list[str], extra: list[str]) -> set[str]:
+        """The entities the owner picked: everything in the areas plus the extra entities."""
         return access.entities_in_areas(self.hass, areas) | set(extra)
+
+    def _entity_ids(self, sub: ConfigSubentry) -> set[str]:
+        """What the stay's guests may read and control.
+
+        A real lock is never among them: a guest who may control it could also write door
+        codes to it. Each one is swapped for its guest door, which only locks and unlocks.
+        """
+        chosen = self._chosen(self.stay_value(sub, ST_AREAS), self.stay_value(sub, ST_ENTITIES))
+        return {
+            access.async_guest_door(self.hass, self.entry, entity_id)
+            if access.is_real_lock(self.hass, entity_id)
+            else entity_id
+            for entity_id in chosen
+        }
+
+    def guest_locks(self) -> set[str]:
+        """Real locks that the defaults or a stay hand to guests: each one gets a guest door."""
+        settings = self.settings
+        chosen = self._chosen(settings[CONF_AREAS], settings[CONF_ENTITIES])
+        for sub in self.stays().values():
+            chosen |= self._chosen(
+                self.stay_value(sub, ST_AREAS), self.stay_value(sub, ST_ENTITIES)
+            )
+        return {entity_id for entity_id in chosen if access.is_real_lock(self.hass, entity_id)}
 
     def _group_name(self, sub: ConfigSubentry) -> str:
         return f"Airbnb: {stay_title(dict(sub.data))}"

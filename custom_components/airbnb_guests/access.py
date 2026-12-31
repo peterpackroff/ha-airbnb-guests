@@ -19,12 +19,17 @@ from homeassistant.auth.const import GROUP_ID_USER
 from homeassistant.auth.providers.homeassistant import async_get_provider
 from homeassistant.components.frontend import DATA_PANELS
 from homeassistant.components.frontend.storage import async_user_store
-from homeassistant.core import HomeAssistant
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
+from .const import DOMAIN
+
 _LOGGER = logging.getLogger(__name__)
+
+_DOOR_PREFIX = "door_"
 
 # No look-alike characters (0/O, 1/l/I) so a password can be read out over the phone.
 _PASSWORD_ALPHABET = "abcdefghjkmnpqrstuvwxyzACDEFGHJKLMNPQRTUVWXYZ2346789"
@@ -83,6 +88,51 @@ def entities_in_areas(hass: HomeAssistant, area_ids: Iterable[str]) -> set[str]:
         if area_id in wanted:
             found.add(entry.entity_id)
     return found
+
+
+# --- guest doors ------------------------------------------------------------------------------
+# Whoever may control a lock entity may also call that lock's own services, and for several
+# lock integrations those write and delete door codes. A guest therefore never gets a real
+# lock: every real lock is swapped for a guest door (lock.py) that can only lock and unlock.
+
+
+def is_real_lock(hass: HomeAssistant, entity_id: str) -> bool:
+    """A lock that belongs to another integration (a guest door of ours is not one)."""
+    if not entity_id.startswith("lock."):
+        return False
+    entry = er.async_get(hass).async_get(entity_id)
+    return entry is None or entry.platform != DOMAIN
+
+
+def door_unique_id(lock_entity: str) -> str:
+    """The unique id of the guest door that stands in for a real lock."""
+    return f"{_DOOR_PREFIX}{lock_entity}"
+
+
+def door_lock(item: er.RegistryEntry) -> str | None:
+    """The real lock a registry entry stands in for, or None if it is not a guest door."""
+    if item.domain != "lock" or item.platform != DOMAIN:
+        return None
+    if not item.unique_id.startswith(_DOOR_PREFIX):
+        return None
+    return item.unique_id.removeprefix(_DOOR_PREFIX)
+
+
+@callback
+def async_guest_door(hass: HomeAssistant, entry: ConfigEntry, lock_entity: str) -> str:
+    """The entity id of the guest door for a real lock; it is registered here if it is new."""
+    object_id = lock_entity.partition(".")[2]
+    return (
+        er.async_get(hass)
+        .async_get_or_create(
+            "lock",
+            DOMAIN,
+            door_unique_id(lock_entity),
+            config_entry=entry,
+            suggested_object_id=f"{object_id}_guests",
+        )
+        .entity_id
+    )
 
 
 def async_ensure_group(
