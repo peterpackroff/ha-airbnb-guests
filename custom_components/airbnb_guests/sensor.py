@@ -32,6 +32,9 @@ class StayStatusSensor(StayEntity, SensorEntity):
     _attr_translation_key = "stay_status"
     _attr_device_class = SensorDeviceClass.ENUM
     _attr_options = [STATUS_UPCOMING, STATUS_ACTIVE]
+    # Login names and the group name can hold a guest's name: shown live, never kept in
+    # the history database.
+    _unrecorded_attributes = frozenset({"group", "guest_logins", "invited_logins"})
 
     def __init__(self, manager: GuestManager, sid: str) -> None:
         super().__init__(manager, sid, "status")

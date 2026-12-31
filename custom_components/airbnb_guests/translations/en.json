@@ -63,7 +63,7 @@
       },
       "access": {
         "title": "Default access for new stays",
-        "description": "Guests can only see and control the entities in these areas (plus any extra entities), and only the chosen dashboards are shown in their sidebar. Each stay starts as a copy of this and can be changed afterwards.",
+        "description": "Guests can only see and control the entities in these areas (plus any extra entities), and only the chosen dashboards are shown in their sidebar. Each stay starts as a copy of this and can be changed afterwards. The booking calendar is never given to guests, also if it is in one of the areas.",
         "data": {
           "area_ids": "Areas",
           "dashboards": "Dashboards",
@@ -94,12 +94,15 @@
           "send_mail": "Mail the invitation to the guest"
         },
         "data_description": {
+          "notify": "Choose the notify service of your own phone only. A notify group that also reaches other people would send them the logins and the door code.",
           "send_mail": "Uses the SMTP integration, and only for stays where you have typed the guest's e-mail address."
         }
       }
     },
     "error": {
-      "unsupported_lock": "These locks are not Z-Wave JS, ZHA or Matter locks, so pick both scripts: {locks}"
+      "unsupported_lock": "These locks are not Z-Wave JS, ZHA or Matter locks, so pick both scripts: {locks}",
+      "notify_shared": "This target reaches other people than you (every phone in the house, or the notifications every user can read). Choose the notify service of your own phone, for example notify.mobile_app_phone.",
+      "notify_unknown": "This notify service does not exist. Type it as notify.name, for example notify.mobile_app_phone."
     }
   },
   "config_subentries": {
@@ -163,7 +166,8 @@
         "invalid_email": "Enter a valid e-mail address.",
         "invalid_pin": "The door code must be 4 to 10 digits.",
         "invalid_period": "Access must end after it begins.",
-        "name_required": "Enter a name."
+        "name_required": "Enter a name.",
+        "user_in_other_stay": "One of these users is attached to another stay in the same period. A user can only be in one stay at a time."
       },
       "abort": {
         "reconfigure_successful": "Stay updated."
@@ -205,7 +209,7 @@
   "services": {
     "refresh": {
       "name": "Refresh",
-      "description": "Read the calendar now and apply every change."
+      "description": "Read the calendar now and apply every change. Locks that did not answer are tried again at once. Administrators only."
     }
   }
 }

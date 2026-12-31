@@ -15,7 +15,13 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 
-from .const import CONF_CLEAR_SCRIPT, CONF_SET_SCRIPT
+from .const import (
+    CONF_CLEAR_SCRIPT,
+    CONF_PIN_LENGTH,
+    CONF_PIN_MODE,
+    CONF_SET_SCRIPT,
+    PIN_MODE_PHONE,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -35,6 +41,21 @@ def generate_pin(length: int, taken: set[str]) -> str:
             return pin
 
 
+def choose_pin(
+    settings: dict[str, Any], phone_digits: str | None, taken: set[str], *, random_only: bool
+) -> str:
+    """The door code for a stay that has no fixed code.
+
+    The phone-digits mode lives in the three lines below, in PIN_MODES (const.py) and in the
+    `pin_mode` texts of the translations. Delete those to remove the mode: a stored setting
+    of `phone_last4` then simply gives random digits.
+    """
+    if not random_only and settings.get(CONF_PIN_MODE) == PIN_MODE_PHONE:
+        if phone_digits and phone_digits not in taken:
+            return str(phone_digits)
+    return generate_pin(settings[CONF_PIN_LENGTH], taken)
+
+
 def lock_platform(hass: HomeAssistant, lock_entity: str) -> str | None:
     """The integration a lock entity belongs to."""
     entry = er.async_get(hass).async_get(lock_entity)
@@ -51,16 +72,44 @@ def describe_backend(hass: HomeAssistant, lock_entity: str, settings: dict[str, 
     return "unsupported"
 
 
-async def _call(hass: HomeAssistant, domain: str, service: str, data: dict[str, Any]) -> None:
+async def _call(
+    hass: HomeAssistant,
+    domain: str,
+    service: str,
+    data: dict[str, Any],
+    *,
+    response: bool = False,
+) -> None:
+    """Call a lock service as Home Assistant itself (no user) and wait for it.
+
+    `response` must be True for the services Home Assistant registers as "response only":
+    without it they refuse the call before they do anything.
+    """
     try:
-        await hass.services.async_call(domain, service, data, blocking=True)
+        await hass.services.async_call(
+            domain, service, data, blocking=True, return_response=response
+        )
     except Exception as err:  # services may raise schema errors as well as HomeAssistantError
         raise LockError(f"{domain}.{service} failed: {err}") from err
 
 
-async def _call_script(hass: HomeAssistant, script_entity: str, variables: dict[str, Any]) -> None:
+def script_service(hass: HomeAssistant, script_entity: str) -> str:
+    """The name of the service that runs a script and waits for it.
+
+    Home Assistant registers that service under the script's own key, which stays the same
+    when the entity id is changed in the UI. `script.turn_on` is not used: it returns before
+    the script has run and hides its errors, so a failed code would look written.
+    """
     _, _, object_id = script_entity.partition(".")
-    await _call(hass, "script", object_id, variables)
+    entry = er.async_get(hass).async_get(script_entity)
+    key = entry.unique_id if entry and entry.platform == "script" else object_id
+    if not hass.services.has_service("script", key):
+        raise LockError(f"The script {script_entity} does not exist")
+    return key
+
+
+async def _call_script(hass: HomeAssistant, script_entity: str, variables: dict[str, Any]) -> None:
+    await _call(hass, "script", script_service(hass, script_entity), variables)
 
 
 async def async_set_code(
@@ -97,6 +146,7 @@ async def async_set_code(
             )
         except LockError as err:  # the user may already exist on the lock
             _LOGGER.debug("Matter set_lock_user for %s: %s", lock_entity, err)
+        # matter.set_lock_credential is a response-only service (matter/services.py)
         await _call(
             hass,
             "matter",
@@ -108,6 +158,7 @@ async def async_set_code(
                 "credential_index": slot,
                 "user_index": slot,
             },
+            response=True,
         )
     elif backend == "script":
         await _call_script(

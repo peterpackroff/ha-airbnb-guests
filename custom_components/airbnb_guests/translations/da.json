@@ -63,7 +63,7 @@
       },
       "access": {
         "title": "Standardadgang for nye ophold",
-        "description": "Gæster kan kun se og styre entiteterne i disse områder (plus eventuelle ekstra entiteter), og kun de valgte dashboards vises i deres sidemenu. Hvert ophold starter som en kopi af dette og kan ændres bagefter.",
+        "description": "Gæster kan kun se og styre entiteterne i disse områder (plus eventuelle ekstra entiteter), og kun de valgte dashboards vises i deres sidemenu. Hvert ophold starter som en kopi af dette og kan ændres bagefter. Booking-kalenderen gives aldrig til gæster, heller ikke hvis den ligger i et af områderne.",
         "data": {
           "area_ids": "Områder",
           "dashboards": "Dashboards",
@@ -94,12 +94,15 @@
           "send_mail": "Send invitationen på mail til gæsten"
         },
         "data_description": {
+          "notify": "Vælg kun notify-tjenesten til din egen telefon. En notify-gruppe, der også når andre, ville sende dem logins og dørkode.",
           "send_mail": "Bruger SMTP-integrationen og gælder kun ophold, hvor du har skrevet gæstens e-mailadresse."
         }
       }
     },
     "error": {
-      "unsupported_lock": "Disse låse er ikke Z-Wave JS-, ZHA- eller Matter-låse, så vælg begge scripts: {locks}"
+      "unsupported_lock": "Disse låse er ikke Z-Wave JS-, ZHA- eller Matter-låse, så vælg begge scripts: {locks}",
+      "notify_shared": "Dette mål når andre end dig (alle telefoner i huset eller de notifikationer, alle brugere kan læse). Vælg notify-tjenesten til din egen telefon, fx notify.mobile_app_telefon.",
+      "notify_unknown": "Denne notify-tjeneste findes ikke. Skriv den som notify.navn, fx notify.mobile_app_telefon."
     }
   },
   "config_subentries": {
@@ -163,7 +166,8 @@
         "invalid_email": "Skriv en gyldig e-mailadresse.",
         "invalid_pin": "Dørkoden skal være 4 til 10 cifre.",
         "invalid_period": "Adgangen skal slutte efter, at den begynder.",
-        "name_required": "Skriv et navn."
+        "name_required": "Skriv et navn.",
+        "user_in_other_stay": "En af disse brugere er tilknyttet et andet ophold i samme periode. En bruger kan kun være i ét ophold ad gangen."
       },
       "abort": {
         "reconfigure_successful": "Opholdet er opdateret."
@@ -190,10 +194,10 @@
     },
     "button": {
       "reset_credentials": {
-        "name": "Reset credentials"
+        "name": "Nulstil adgangskoder"
       },
       "send_invite": {
-        "name": "Send invitation"
+        "name": "Send invitationen"
       }
     },
     "lock": {
@@ -205,7 +209,7 @@
   "services": {
     "refresh": {
       "name": "Opdatér",
-      "description": "Læs kalenderen nu og gennemfør alle ændringer."
+      "description": "Læs kalenderen nu og gennemfør alle ændringer. Låse, der ikke svarede, prøves igen med det samme. Kun for administratorer."
     }
   }
 }

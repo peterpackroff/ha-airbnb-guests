@@ -205,10 +205,12 @@ class InviteView(HomeAssistantView):
         lang = _language(request)
         t = _TEXT[lang]
         who = request.remote or "unknown"
-        if self._throttled(who):
-            return _notice(lang, t["slow_down"], 429)
+        # The key is checked before the limit: a real guest behind the same address as
+        # somebody who is guessing (a shared proxy, the house's own router) still gets in.
         found = self._find(hass, token)
         if found is None:
+            if self._throttled(who):
+                return _notice(lang, t["slow_down"], 429)
             self._fail(who)
             return _notice(lang, t["invalid"], 404)
         manager, sid = found

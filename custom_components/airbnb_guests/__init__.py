@@ -7,6 +7,7 @@ import logging
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.typing import ConfigType
 
 from .const import DOMAIN, SERVICE_REFRESH
@@ -26,9 +27,10 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
     async def _refresh(_call: ServiceCall) -> None:
         for entry in hass.config_entries.async_loaded_entries(DOMAIN):
-            await entry.runtime_data.async_reconcile()
+            await entry.runtime_data.async_refresh()
 
-    hass.services.async_register(DOMAIN, SERVICE_REFRESH, _refresh)
+    # Administrators only: a refresh reads the calendar and talks to the locks.
+    async_register_admin_service(hass, DOMAIN, SERVICE_REFRESH, _refresh)
     return True
 
 
@@ -48,8 +50,13 @@ async def _changed(hass: HomeAssistant, entry: AirbnbGuestsConfigEntry) -> None:
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: AirbnbGuestsConfigEntry) -> bool:
+    """A reload leaves every login and code alone. Disabling the integration removes them:
+    nothing would end the guests' access while it is switched off."""
     if unloaded := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
-        await entry.runtime_data.async_stop()
+        manager = entry.runtime_data
+        await manager.async_stop()
+        if entry.disabled_by is not None:
+            await manager.async_remove_access()
     return unloaded
 
 

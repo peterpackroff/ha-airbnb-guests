@@ -9,8 +9,18 @@ SUBENTRY_STAY = "stay"
 
 STORAGE_VERSION = 1
 POLL_INTERVAL = timedelta(minutes=15)
-RETRY_DELAY = 60  # seconds, used when a lock or the calendar could not be reached
-MISSING_SYNCS_BEFORE_REMOVAL = 3  # a booking must vanish from the feed this many polls in a row
+RETRY_DELAY = 60  # seconds before the first retry; it doubles for every failure in a row
+RETRY_MAX = 3600  # the longest pause between two retries, in seconds
+REGISTRY_DELAY = 5  # seconds to wait for more device, entity and area changes before acting
+STOP_WAIT = 60  # seconds a reload or shutdown waits for a running pass to finish
+# A booking is taken as cancelled only when it has been gone from this many calendar reads
+# (at most one is counted per poll interval) and for at least this long. Remote Calendar
+# fetches the feed about once a day, so a single bad fetch can look "gone" for hours.
+MISSING_SYNCS_BEFORE_REMOVAL = 3
+MISSING_TIME_BEFORE_REMOVAL = timedelta(hours=24)
+# A booking whose stay the owner deleted is remembered, so it is not created again. It is
+# forgotten when it has not been in the calendar for this long.
+DISMISSED_KEEP = timedelta(days=30)
 
 # --- global settings (config entry options) ---------------------------------------------------
 CONF_CALENDAR = "calendar"
@@ -40,6 +50,10 @@ CONF_SEND_MAIL = "send_mail"
 
 PIN_MODE_RANDOM = "random"
 PIN_MODE_PHONE = "phone_last4"
+PIN_MODES = (PIN_MODE_RANDOM, PIN_MODE_PHONE)
+
+# Notify targets that reach more people than the owner: logins and codes never go there.
+SHARED_NOTIFY = ("notify.notify", "notify.persistent_notification", "notify.send_message")
 
 DEFAULTS: dict[str, object] = {
     CONF_CALENDAR: "",
