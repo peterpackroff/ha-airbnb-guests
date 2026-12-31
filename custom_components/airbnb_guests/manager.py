@@ -30,7 +30,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 from homeassistant.util import slugify
 
-from . import access, locks, mail
+from . import access, guard, locks, mail
 from .const import (
     CALENDAR_FIELDS,
     CONF_AREAS,
@@ -644,6 +644,7 @@ class GuestManager:
         now = self._now()
         settings = self.settings
         failed = False
+        guard.async_refresh(self.hass)  # commands that other integrations added since
 
         # Stays deleted in the UI go first: a booking that is still in the calendar must not
         # be created again by the sync below.
